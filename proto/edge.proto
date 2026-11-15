@@ -1,0 +1,67 @@
+syntax = "proto3";
+package angelcloud.edge.v1;
+option go_package = "angelcloud/backend/api/edge/v1;edgev1";
+service Edge {
+  rpc Watch(WatchRequest) returns (stream Snapshot);
+  rpc Report(ReportRequest) returns (ReportResponse);
+  rpc GetACMEChallenge(ACMEChallengeRequest) returns (ACMEChallengeResponse);
+  rpc ListStorageBuckets(StorageListRequest) returns (StorageListResponse);
+}
+message WatchRequest { string edge_id = 1; uint32 protocol_version = 2; }
+message ReportRequest { string edge_id = 1; string revision = 2; string error = 3; }
+message ReportResponse {}
+message ACMEChallengeRequest { string edge_id = 1; string hostname = 2; string token = 3; }
+message ACMEChallengeResponse { string key_authorization = 1; }
+message Snapshot {
+  uint32 protocol_version = 1;
+  string revision = 2;
+  repeated Route routes = 3;
+  repeated Certificate certificates = 4;
+  repeated string trusted_proxy_cidrs = 5;
+  repeated string client_ip_headers = 6;
+  repeated StorageBucket storage_buckets = 8;
+  string storage_domain = 9;
+  int64 storage_expires_unix_ms = 10;
+  reserved 7;
+  reserved "challenge_upstream";
+}
+message Identity {
+  string namespace_id = 1;
+  string service_id = 2;
+  string service_name = 3;
+  string logs_account_id = 4;
+}
+message Route {
+  repeated string hosts = 1;
+  string path = 2;
+  bool exact = 3;
+  bool strip_path = 4;
+  repeated string upstreams = 5;
+  Identity identity = 6;
+  string redirect_host = 7;
+  bool https_only = 8;
+  string response_body = 9;
+  uint32 response_status = 10;
+}
+message Certificate {
+  repeated string names = 1;
+  string certificate_pem = 2;
+  string private_key_pem = 3;
+}
+
+message StorageBucket {
+ string namespace_id = 1;
+ string namespace_slug = 2;
+ string volume_id = 3;
+ string name = 4;
+ string runner_id = 5;
+ string endpoint = 6;
+ string instance_id = 7;
+ string edge_token = 8;
+ string logs_account_id = 9;
+ int64 created_unix_ms = 10;
+}
+
+message StorageListHeader { string name=1; repeated string values=2; }
+message StorageListRequest { string edge_id=1; string method=2; string authority=3; string escaped_path=4; string raw_query=5; repeated StorageListHeader headers=6; }
+message StorageListResponse { int32 status=1; string code=2; repeated StorageBucket buckets=3; string namespace_id=4; string logs_account_id=5; }

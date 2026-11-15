@@ -1,0 +1,89 @@
+# kproxy
+
+Angelcloud's stateless reverse proxy. Pingora serves HTTP/1.1 and HTTP/2; Quinn
+and h3 serve HTTP/3 over QUIC through an authenticated streaming loopback bridge
+into the same Pingora request pipeline. Configuration and TLS assets arrive over
+authenticated gRPC from the backend and are kept only in memory.
+
+Design and migration details live in [`../docs/kproxy.md`](../docs/kproxy.md).
+
+## Build
+
+On a separate build machine, install a current Rust toolchain, a C compiler, CMake, pkgconf, protobuf (`protoc`),
+and OpenSSL development files. On FreeBSD, the base OpenSSL headers and libraries
+are sufficient. Build against them with `OPENSSL_NO_VENDOR=1 OPENSSL_LIB_DIR=/usr/lib OPENSSL_INCLUDE_DIR=/usr/include make build`. On other systems run `make build`. Run `make test` afterwards.
+
+Deploy only the built binary to production. FreeBSD uses its existing base OpenSSL libraries; no Rust/Cargo, CMake, or other build packages are required on the production host. Cross-compiling from macOS requires a matching FreeBSD sysroot and LLVM/lld, including LLVM ar/ranlib for CMake dependencies.
+
+`Cargo.lock` pins dependencies. `proto/edge.proto` mirrors the backend protocol;
+`make proto-check` checks for drift. Run `make proto` in the backend to regenerate
+its Go bindings after changing both copies.
+
+## Run
+
+Provide `KPROXY_EDGE_ID` and `KPROXY_TOKEN` in the environment. `KPROXY_BACKEND`
+defaults to `http://127.0.0.1:7443`; a bare `host:port` also defaults to plaintext.
+The backend edge record must have `driver=kproxy` and `token_hash` set to the
+lowercase SHA-256 hex digest of the token. Generate a token with at least 32 bytes
+of randomness and keep it in an operator-managed credential file, outside the
+proxy's working state. Rotate by replacing the backend hash and restarting the
+proxy with the replacement credential. A revoked watch loses access within one
+poll interval.
+
+Plaintext gRPC is the default. A bare address or `http://` uses plaintext and
+`https://` uses TLS, including for private/WireGuard targets. For a private CA set
+`KPROXY_CA_FILE`. The shared backend listener supports optional TLS; selecting
+HTTPS still requires certificate verification and never falls back to HTTP.
+
+Defaults: TCP 80 (HTTP), TCP 443 (HTTPS), UDP 443 (HTTP/3), loopback TCP 9088
+(internal QUIC bridge), loopback TCP 9090 (status). Override with `--http`,
+`--https`, `--quic`, `--bridge` and `--admin`. Bridge/admin must remain loopback.
+`Alt-Svc` advertises the configured QUIC port after the UDP listener starts.
+
+Access logs are JSON lines on stdout, compatible with `kproxy-logs-ingest`; process
+messages go to stderr. Logs must be captured by a supervisor/collector. The
+proxy has no on-disk queue, configuration cache, certificate files, or database.
+An already-running proxy keeps serving during a backend outage. A restarted one
+requires a backend snapshot before becoming ready.
+
+## Pages
+
+Edit `html/4xx.html` (unknown host), `html/5xx.html` (unavailable/upstream error),
+and `html/secret.txt` (the exact `/.well-known/secret.txt` response). They are
+compiled into the binary with `include_str!`; rebuild to publish edits. The HTML
+is ordinary UTF-8, not a JSON-escaped string. Application-generated error responses
+pass through; only proxy-generated errors use the unavailable page.
+
+## FreeBSD service
+
+Copy the playbook, `rc.d/`, and the built binary to
+`/data/srv/apps/kproxy.service/`, placing the binary at `bin/kproxy`.
+Create a root-owned `env` file with `KPROXY_EDGE_ID` and `KPROXY_TOKEN`
+(mode 0600). Set `KPROXY_BACKEND` only to override its local plaintext default. Run the playbook after stopping the old listener during
+cutover. The firewall block is syntax-validated but never automatically loaded.
+The playbook accepts a prebuilt binary, tracks binary/environment checksums, and waits for `/readyz` after starting the service. Changing `env` and rerunning the playbook restarts kproxy.
+The service supervisor captures `kproxy-access.log` and `kproxy.log` under
+`/data/log/angelcloud`; point the existing collector at the new access log.
+
+ACME challenge responses are fetched directly from the backend through an
+authenticated gRPC call. The edge does not proxy console/API or S3 requests to
+the backend; `console_upstream` has been removed from the edge collection.
+
+The UI and `edge_configs` records are unchanged. kproxy intentionally ignores
+those configurations, including cache and WAF toggles.
+
+## Verification
+
+`cargo test --all-targets` covers negotiation, route boundaries, snapshot rejection,
+client-IP trust and embedded pages. Build `cargo build --examples`, then run in
+`backend/`:
+
+```sh
+KPROXY_TEST_BINARY=../kproxy/target/debug/kproxy \
+KPROXY_H3_TEST_BINARY=../kproxy/target/debug/examples/h3-get \
+go test ./internal/platform -run '^TestKproxy' -count=1
+```
+
+This exercises a real gRPC connection and proxy process, upstream routing, HTTP,
+TLS, HTTP/3 with certificate verification, streaming, headers, log redaction and
+backend-outage behavior. The test uses a private test CA, never public ACME.

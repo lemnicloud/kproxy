@@ -1,0 +1,21 @@
+#!/bin/sh
+# PROVIDE: kproxy
+# REQUIRE: LOGIN DAEMON NETWORKING
+# KEYWORD: shutdown
+. /etc/rc.subr
+name=kproxy
+rcvar=kproxy_enable
+load_rc_config "$name"
+: ${kproxy_enable:=NO}
+: ${kproxy_dir:=/data/srv/apps/kproxy.service}
+: ${kproxy_log_dir:=/data/log/angelcloud}
+pidfile=/var/run/kproxy.pid
+command=/usr/sbin/daemon
+procname=/usr/sbin/daemon
+command_args="-P ${pidfile} -r -R 5 ${kproxy_dir}/run"
+start_precmd=kproxy_prestart
+kproxy_prestart() {
+ install -d -m 0755 "$kproxy_log_dir"
+ [ -x "$kproxy_dir/bin/kproxy" ] && [ -f "$kproxy_dir/env" ]
+}
+run_rc_command "$1"

@@ -1,0 +1,144 @@
+---
+- name: kproxy
+  hosts: localhost
+  connection: local
+  become: true
+  vars:
+    kproxy_dir: /data/srv/apps/kproxy.service
+    kproxy_log_dir: /data/log/angelcloud
+    kproxy_pf_conf: /data/etc/pf.conf
+  tasks:
+    - name: Create directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: wheel
+        mode: '0755'
+      loop:
+        - "{{ kproxy_dir }}"
+        - "{{ kproxy_dir }}/bin"
+        - "{{ kproxy_dir }}/rc.d"
+        - "{{ kproxy_log_dir }}"
+    - name: Check prebuilt binary
+      ansible.builtin.stat:
+        path: "{{ kproxy_dir }}/bin/kproxy"
+        checksum_algorithm: sha256
+      register: kproxy_binary
+    - name: Require prebuilt binary
+      ansible.builtin.assert:
+        that: kproxy_binary.stat.isreg | default(false)
+        fail_msg: Copy a prebuilt FreeBSD kproxy binary into bin/kproxy. Build it on a separate builder.
+    - name: Protect binary
+      ansible.builtin.file:
+        path: "{{ kproxy_dir }}/bin/kproxy"
+        owner: root
+        group: wheel
+        mode: '0500'
+    - name: Require edge credentials
+      ansible.builtin.stat:
+        path: "{{ kproxy_dir }}/env"
+        checksum_algorithm: sha256
+      register: kproxy_env
+      no_log: true
+    - name: Check environment file
+      ansible.builtin.assert:
+        that: kproxy_env.stat.isreg | default(false)
+        fail_msg: Create env with KPROXY_EDGE_ID and KPROXY_TOKEN first. KPROXY_BACKEND is optional.
+    - name: Protect credentials
+      ansible.builtin.file:
+        path: "{{ kproxy_dir }}/env"
+        owner: root
+        group: wheel
+        mode: '0600'
+    - name: Track environment changes
+      ansible.builtin.copy:
+        dest: "{{ kproxy_dir }}/env.deployed"
+        content: "{{ kproxy_env.stat.checksum }}\n"
+        owner: root
+        group: wheel
+        mode: '0600'
+      no_log: true
+      notify: Restart kproxy
+    - name: Install launcher
+      ansible.builtin.copy:
+        dest: "{{ kproxy_dir }}/run"
+        owner: root
+        group: wheel
+        mode: '0700'
+        content: |
+          #!/bin/sh
+          set -eu
+          set -a
+          . '{{ kproxy_dir }}/env'
+          set +a
+          exec '{{ kproxy_dir }}/bin/kproxy' >> '{{ kproxy_log_dir }}/kproxy-access.log' 2>> '{{ kproxy_log_dir }}/kproxy.log'
+      notify: Restart kproxy
+    - name: Install service
+      ansible.builtin.copy:
+        src: "{{ kproxy_dir }}/rc.d/kproxy"
+        dest: /usr/local/etc/rc.d/kproxy
+        remote_src: true
+        mode: '0555'
+      notify: Restart kproxy
+    - name: Track binary changes
+      ansible.builtin.copy:
+        dest: "{{ kproxy_dir }}/bin/kproxy.deployed"
+        content: "{{ kproxy_binary.stat.checksum }}\n"
+        owner: root
+        group: wheel
+        mode: '0644'
+      notify: Restart kproxy
+    - name: Remove obsolete binary tracking copy
+      ansible.builtin.file:
+        path: "{{ kproxy_dir }}/bin/kproxy.installed"
+        state: absent
+    - name: Configure FreeBSD service
+      ansible.builtin.lineinfile:
+        path: /etc/rc.conf
+        create: true
+        owner: root
+        group: wheel
+        mode: '0644'
+        regexp: '^{{ item.name }}\s*='
+        line: '{{ item.name }}="{{ item.value }}"'
+      loop:
+        - {name: kproxy_enable, value: 'YES'}
+        - {name: kproxy_dir, value: '{{ kproxy_dir }}'}
+        - {name: kproxy_log_dir, value: '{{ kproxy_log_dir }}'}
+      notify: Restart kproxy
+    - name: Public HTTP HTTPS and QUIC
+      ansible.builtin.blockinfile:
+        path: "{{ kproxy_pf_conf }}"
+        marker: '# {mark} ANSIBLE MANAGED: angelcloud edge'
+        block: |
+          pass in on $ext_if proto tcp to port { 80, 443 }
+          pass in on $ext_if proto udp to port 443
+        validate: /sbin/pfctl -nf %s
+      register: kproxy_pf
+    - name: Explain firewall reload
+      ansible.builtin.debug:
+        msg: "Rules validated but not loaded. Apply with pfctl -f {{ kproxy_pf_conf }} during cutover."
+      when: kproxy_pf.changed
+    - name: Apply pending restarts
+      ansible.builtin.meta: flush_handlers
+    - name: Start kproxy
+      ansible.builtin.service:
+        name: kproxy
+        state: started
+    - name: Wait for routes certificates and QUIC
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/readyz
+        use_proxy: false
+        status_code: 200
+        timeout: 3
+      register: kproxy_ready
+      until: kproxy_ready.status | default(0) == 200
+      retries: 30
+      delay: 1
+      when: not ansible_check_mode
+  handlers:
+    - name: Restart kproxy
+      ansible.builtin.service:
+        name: kproxy
+        state: restarted

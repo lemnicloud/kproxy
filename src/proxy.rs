@@ -1,0 +1,656 @@
+use crate::{
+    proto::Route,
+    state::{Config, State, Upstream},
+};
+use async_trait::async_trait;
+use bytes::Bytes;
+use pingora::{
+    http::{RequestHeader, ResponseHeader},
+    modules::http::{
+        HttpModules,
+        compression::{ResponseCompression, ResponseCompressionBuilder},
+    },
+    prelude::*,
+    protocols::http::compression::Algorithm,
+    proxy::FailToProxy,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub struct Proxy {
+    pub state: Arc<State>,
+    pub bridge_only: bool,
+}
+pub struct Context {
+    started: Instant,
+    config: Option<Arc<Config>>,
+    route: Option<Route>,
+    client_ip: IpAddr,
+    remote: SocketAddr,
+    tls: bool,
+    request: Value,
+    selected: Option<Arc<Upstream>>,
+    tried: HashSet<String>,
+    proto: String,
+    storage: Option<crate::proto::StorageBucket>,
+    s3: bool,
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(u) = self.selected.take() {
+            u.active.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+fn headers(headers: &http::HeaderMap) -> Value {
+    let mut map = serde_json::Map::new();
+    for name in headers.keys() {
+        if name.as_str().starts_with("x-kproxy-") {
+            continue;
+        };
+        let sensitive = matches!(
+            name.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "x-amz-security-token"
+        );
+        let vals: Vec<_> = headers
+            .get_all(name)
+            .iter()
+            .map(|v| {
+                if sensitive {
+                    "REDACTED".into()
+                } else {
+                    if name.as_str() == "referer" {
+                        crate::s3::redact_uri(&String::from_utf8_lossy(v.as_bytes()))
+                    } else {
+                        String::from_utf8_lossy(v.as_bytes()).into_owned()
+                    }
+                }
+            })
+            .collect();
+        map.insert(name.to_string(), json!(vals));
+    }
+    Value::Object(map)
+}
+fn is_tls(s: &Session) -> bool {
+    s.digest().and_then(|d| d.ssl_digest.as_ref()).is_some()
+}
+pub(crate) fn defaults(state: &State, response: &mut ResponseHeader, tls: bool) -> Result<()> {
+    for (k, v) in [
+        ("Server", "angelcloud"),
+        ("X-Powered-By", "internet"),
+        ("X-Content-Type-Options", "nosniff"),
+    ] {
+        response.insert_header(k, v)?;
+    }
+    response.remove_header("Via");
+    if tls {
+        response.insert_header("Strict-Transport-Security", "max-age=15768000; preload")?;
+        if state.quic_ready.load(Ordering::Acquire) {
+            response.insert_header("Alt-Svc", format!("h3=\":{}\"; ma=86400", state.quic_port))?;
+        }
+    }
+    Ok(())
+}
+async fn reply(
+    state: &State,
+    s: &mut Session,
+    ctx: &Context,
+    status: u16,
+    body: &str,
+    content_type: &str,
+    location: Option<String>,
+) -> Result<bool> {
+    let mut response = ResponseHeader::build(status, Some(8))?;
+    defaults(state, &mut response, ctx.tls)?;
+    response.insert_header("Content-Type", content_type)?;
+    response.insert_header("Content-Length", body.len().to_string())?;
+    if s.req_header()
+        .uri
+        .path()
+        .starts_with("/.well-known/acme-challenge/")
+    {
+        response.insert_header("Cache-Control", "no-store")?;
+    }
+    if status == 405 {
+        response.insert_header("Allow", "GET")?;
+    }
+    if let Some(location) = location {
+        response.insert_header("Location", location)?;
+    }
+    let head = s.req_header().method == http::Method::HEAD;
+    s.write_response_header(Box::new(response), head || body.is_empty())
+        .await?;
+    if !head && !body.is_empty() {
+        s.write_response_body(Some(Bytes::copy_from_slice(body.as_bytes())), true)
+            .await?;
+    }
+    Ok(true)
+}
+pub fn not_found() -> &'static str {
+    include_str!("../html/4xx.html")
+}
+pub fn unavailable() -> &'static str {
+    include_str!("../html/5xx.html")
+}
+
+#[async_trait]
+impl ProxyHttp for Proxy {
+    type CTX = Context;
+    fn new_ctx(&self) -> Context {
+        Context {
+            started: Instant::now(),
+            config: None,
+            route: None,
+            client_ip: "0.0.0.0".parse().unwrap(),
+            remote: "0.0.0.0:0".parse().unwrap(),
+            tls: false,
+            request: Value::Null,
+            selected: None,
+            tried: HashSet::new(),
+            proto: String::new(),
+            storage: None,
+            s3: false,
+        }
+    }
+    fn init_downstream_modules(&self, modules: &mut HttpModules) {
+        modules.add_module(ResponseCompressionBuilder::enable(4));
+    }
+    async fn request_filter(&self, s: &mut Session, ctx: &mut Context) -> Result<bool> {
+        self.state.requests.fetch_add(1, Ordering::Relaxed);
+        ctx.remote = s
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .copied()
+            .unwrap_or(ctx.remote);
+        ctx.tls = is_tls(s);
+        ctx.proto = format!("{:?}", s.req_header().version);
+        if self.bridge_only {
+            let valid = s
+                .req_header()
+                .headers
+                .get("x-kproxy-token")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s == self.state.bridge_token);
+            if !valid {
+                return reply(&self.state, s, ctx, 403, "Forbidden\n", "text/plain", None).await;
+            }
+            if let Some(remote) = s
+                .req_header()
+                .headers
+                .get("x-kproxy-peer")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+            {
+                ctx.remote = remote;
+            }
+            ctx.tls = true;
+            ctx.proto = "HTTP/3.0".into();
+        }
+        ctx.remote = SocketAddr::new(ctx.remote.ip().to_canonical(), ctx.remote.port());
+        ctx.config = self.state.config.load_full();
+        let authority = s
+            .req_header()
+            .headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| {
+                s.req_header()
+                    .uri
+                    .authority()
+                    .map(|v| v.as_str())
+                    .unwrap_or("")
+            })
+            .to_string();
+        let host = authority
+            .parse::<http::uri::Authority>()
+            .ok()
+            .map(|a| a.host().trim_end_matches('.').to_ascii_lowercase())
+            .unwrap_or_default();
+        ctx.client_ip = ctx
+            .config
+            .as_ref()
+            .map(|c| c.client_ip(ctx.remote.ip(), &s.req_header().headers))
+            .unwrap_or(ctx.remote.ip());
+        let target = s
+            .req_header()
+            .uri
+            .path_and_query()
+            .map(|v| v.as_str())
+            .unwrap_or("/");
+        ctx.request = json!({"remote_ip":ctx.remote.ip().to_string(),"remote_port":ctx.remote.port().to_string(),"client_ip":ctx.client_ip.to_string(),"proto":ctx.proto,"method":s.req_header().method.as_str(),"host":authority,"uri":crate::s3::redact_uri(target),"headers":headers(&s.req_header().headers)});
+        if ctx.tls {
+            let metadata = if self.bridge_only {
+                s.req_header()
+                    .headers
+                    .get("x-kproxy-tls")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| serde_json::from_str::<Value>(v).ok())
+            } else {
+                s.digest()
+                    .and_then(|d| d.ssl_digest.as_ref())
+                    .and_then(|d| d.extension.get::<crate::state::TlsMetadata>())
+                    .map(|m| m.0.clone())
+            };
+            if let Some(metadata) = metadata {
+                ctx.request["tls"] = metadata;
+            }
+        }
+        // Internal transport metadata is never forwarded to applications.
+        for name in ["x-kproxy-token", "x-kproxy-peer", "x-kproxy-tls"] {
+            s.req_header_mut().remove_header(name);
+        }
+        if let Some(config) = ctx.config.clone()
+            && crate::s3::is_host(&config, &host)
+            && (ctx.tls
+                || !s
+                    .req_header()
+                    .uri
+                    .path()
+                    .starts_with("/.well-known/acme-challenge/"))
+        {
+            ctx.s3 = true;
+            ctx.storage = crate::s3::selected_bucket(&config, &host, s.req_header().uri.path());
+            if let Some(compression) = s.downstream_modules_ctx.get_mut::<ResponseCompression>() {
+                compression.adjust_level(0);
+            }
+
+            let (handled, bucket) =
+                crate::s3::serve(&self.state, &config, s, &host, ctx.tls).await?;
+            ctx.storage = bucket;
+            return Ok(handled);
+        }
+        let encoding = crate::compression::choose(&s.req_header().headers);
+        let mut normalized = s.req_header().clone();
+        normalized.remove_header("Accept-Encoding");
+        if let Ok(Some(name)) = encoding {
+            normalized.insert_header("Accept-Encoding", name)?;
+        }
+        if let Some(compression) = s.downstream_modules_ctx.get_mut::<ResponseCompression>() {
+            **compression =
+                pingora::protocols::http::compression::ResponseCompressionCtx::new(4, false, false);
+            compression.request_filter(&normalized);
+        }
+        if encoding.is_err() {
+            return reply(
+                &self.state,
+                s,
+                ctx,
+                406,
+                "No acceptable content encoding\n",
+                "text/plain",
+                None,
+            )
+            .await;
+        }
+        let path = s.req_header().uri.path().to_string();
+        ctx.route = ctx
+            .config
+            .as_ref()
+            .and_then(|config| config.route(&host, &path))
+            .cloned();
+        if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
+            if s.req_header().method != http::Method::GET {
+                return reply(
+                    &self.state,
+                    s,
+                    ctx,
+                    405,
+                    "Method not allowed\n",
+                    "text/plain; charset=utf-8",
+                    None,
+                )
+                .await;
+            }
+            if token.is_empty()
+                || token.len() > 512
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return reply(
+                    &self.state,
+                    s,
+                    ctx,
+                    404,
+                    not_found(),
+                    "text/html; charset=utf-8",
+                    None,
+                )
+                .await;
+            }
+            return match crate::control::challenge(&self.state, &host, token).await {
+                Ok(body) => {
+                    reply(
+                        &self.state,
+                        s,
+                        ctx,
+                        200,
+                        &body,
+                        "text/plain; charset=utf-8",
+                        None,
+                    )
+                    .await
+                }
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        tonic::Code::NotFound | tonic::Code::InvalidArgument
+                    ) =>
+                {
+                    reply(
+                        &self.state,
+                        s,
+                        ctx,
+                        404,
+                        not_found(),
+                        "text/html; charset=utf-8",
+                        None,
+                    )
+                    .await
+                }
+                Err(_) => {
+                    reply(
+                        &self.state,
+                        s,
+                        ctx,
+                        503,
+                        unavailable(),
+                        "text/html; charset=utf-8",
+                        None,
+                    )
+                    .await
+                }
+            };
+        }
+        let Some(_config) = &ctx.config else {
+            return reply(
+                &self.state,
+                s,
+                ctx,
+                503,
+                unavailable(),
+                "text/html; charset=utf-8",
+                None,
+            )
+            .await;
+        };
+        let Some(route) = ctx.route.clone() else {
+            return reply(
+                &self.state,
+                s,
+                ctx,
+                404,
+                not_found(),
+                "text/html; charset=utf-8",
+                None,
+            )
+            .await;
+        };
+        if route.response_status != 0 {
+            return reply(
+                &self.state,
+                s,
+                ctx,
+                route.response_status as u16,
+                &route.response_body,
+                "text/plain; charset=utf-8",
+                None,
+            )
+            .await;
+        }
+        if path == "/.well-known/secret.txt" {
+            return reply(
+                &self.state,
+                s,
+                ctx,
+                200,
+                include_str!("../html/secret.txt"),
+                "text/plain; charset=utf-8",
+                None,
+            )
+            .await;
+        }
+        if !route.redirect_host.is_empty() || route.https_only && !ctx.tls {
+            let location = format!(
+                "https://{}{}",
+                if route.redirect_host.is_empty() {
+                    &host
+                } else {
+                    &route.redirect_host
+                },
+                s.req_header()
+                    .uri
+                    .path_and_query()
+                    .map(|v| v.as_str())
+                    .unwrap_or("/")
+            );
+            return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
+        }
+        if !route.path.is_empty() && !route.exact && path.eq_ignore_ascii_case(&route.path) {
+            let query = s
+                .req_header()
+                .uri
+                .query()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default();
+            let location = format!("{path}/{query}");
+            return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
+        }
+        if route.upstreams.is_empty() {
+            return reply(
+                &self.state,
+                s,
+                ctx,
+                503,
+                unavailable(),
+                "text/html; charset=utf-8",
+                None,
+            )
+            .await;
+        }
+        if let Some(compression) = s.downstream_modules_ctx.get_mut::<ResponseCompression>() {
+            compression.adjust_algorithm_level(Algorithm::Gzip, 4);
+            compression.adjust_algorithm_level(Algorithm::Brotli, 4);
+            compression.adjust_algorithm_level(Algorithm::Zstd, 3);
+        }
+        Ok(false)
+    }
+    async fn upstream_peer(&self, _s: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
+        if let Some(previous) = ctx.selected.take() {
+            previous.active.fetch_sub(1, Ordering::Relaxed);
+        }
+        let route = ctx.route.as_ref().unwrap();
+        let chosen = route
+            .upstreams
+            .iter()
+            .filter(|u| !ctx.tried.contains(*u))
+            .map(|address| (address, self.state.upstream(address)))
+            .filter(|(_, u)| {
+                let f = u.failed.lock().unwrap();
+                f.0 < 3 || f.1.is_none_or(|at| at.elapsed() > Duration::from_secs(10))
+            })
+            .min_by_key(|(_, u)| u.active.load(Ordering::Relaxed));
+        let Some((address, upstream)) = chosen else {
+            return Error::e_explain(ErrorType::HTTPStatus(503), "no available upstream");
+        };
+        upstream.active.fetch_add(1, Ordering::Relaxed);
+        ctx.selected = Some(upstream);
+        ctx.tried.insert(address.clone());
+        let mut peer = HttpPeer::new(address.parse::<SocketAddr>().unwrap(), false, String::new());
+        peer.options.connection_timeout = Some(Duration::from_secs(2));
+        peer.options.read_timeout = Some(Duration::from_secs(60));
+        peer.options.write_timeout = Some(Duration::from_secs(60));
+        peer.options.idle_timeout = Some(Duration::from_secs(90));
+        Ok(Box::new(peer))
+    }
+    async fn upstream_request_filter(
+        &self,
+        _s: &mut Session,
+        req: &mut RequestHeader,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        req.insert_header("X-Real-IP", ctx.client_ip.to_string())?;
+        req.insert_header("X-Forwarded-For", ctx.client_ip.to_string())?;
+        req.insert_header("X-Forwarded-Proto", if ctx.tls { "https" } else { "http" })?;
+        if let Some(host) = ctx.request["host"].as_str() {
+            req.insert_header("X-Forwarded-Host", host)?;
+        }
+        req.remove_header("X-Angel-Service-Id");
+        req.remove_header("X-Angel-Service-Name");
+        if let Some(route) = &ctx.route {
+            if let Some(i) = &route.identity {
+                req.insert_header("X-Angel-Service-Id", i.service_id.clone())?;
+                req.insert_header("X-Angel-Service-Name", i.service_name.clone())?;
+            }
+            if route.strip_path {
+                let path = if route.exact {
+                    "/"
+                } else {
+                    req.uri
+                        .path()
+                        .get(route.path.len()..)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("/")
+                };
+                let query = req.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+                let uri = format!("{path}{query}")
+                    .parse()
+                    .map_err(|_| Error::new(ErrorType::HTTPStatus(400)))?;
+                req.set_uri(uri);
+            }
+        };
+        Ok(())
+    }
+    async fn response_filter(
+        &self,
+        s: &mut Session,
+        response: &mut ResponseHeader,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        defaults(&self.state, response, ctx.tls)?;
+        if let Some(u) = &ctx.selected {
+            *u.failed.lock().unwrap() = (0, None);
+        }
+        let no_transform = response
+            .headers
+            .get_all("cache-control")
+            .iter()
+            .chain(s.req_header().headers.get_all("cache-control").iter())
+            .any(|v| {
+                v.to_str()
+                    .unwrap_or("")
+                    .split(',')
+                    .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
+            });
+        let event_stream = response
+            .headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|t| t.starts_with("text/event-stream"));
+        if (no_transform
+            || event_stream
+            || response.status.as_u16() == 206
+            || response.headers.contains_key("content-encoding")
+            || !response.headers.contains_key("content-length"))
+            && let Some(c) = s.downstream_modules_ctx.get_mut::<ResponseCompression>()
+        {
+            c.adjust_level(0);
+        };
+        Ok(())
+    }
+    fn fail_to_connect(
+        &self,
+        _s: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Context,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        if let Some(u) = &ctx.selected {
+            let mut f = u.failed.lock().unwrap();
+            f.0 += 1;
+            f.1 = Some(Instant::now());
+        }
+        e.set_retry(
+            ctx.started.elapsed() < Duration::from_secs(5)
+                && ctx
+                    .route
+                    .as_ref()
+                    .is_some_and(|r| ctx.tried.len() < r.upstreams.len()),
+        );
+        e
+    }
+    // Once a request has reached an upstream, never replay it automatically.
+    fn error_while_proxy(
+        &self,
+        _: &HttpPeer,
+        _: &mut Session,
+        mut e: Box<Error>,
+        _: &mut Context,
+        _: bool,
+    ) -> Box<Error> {
+        e.set_retry(false);
+        e
+    }
+    async fn fail_to_proxy(&self, s: &mut Session, e: &Error, ctx: &mut Context) -> FailToProxy {
+        let code = match e.etype() {
+            ErrorType::HTTPStatus(c) => *c,
+            ErrorType::ReadTimedout | ErrorType::WriteTimedout => 504,
+            _ => 502,
+        };
+        if ctx.s3 && s.response_written().is_none() {
+            let s3_code = match code {
+                400 => "InvalidRequest",
+                403 => "AccessDenied",
+                404 => "NoSuchKey",
+                409 => "Conflict",
+                416 => "InvalidRange",
+                507 => "InsufficientStorage",
+                _ => "ServiceUnavailable",
+            };
+            let _ = crate::s3::error(&self.state, s, ctx.tls, code, s3_code).await;
+        } else if s.response_written().is_none() {
+            let _ = reply(
+                &self.state,
+                s,
+                ctx,
+                code,
+                unavailable(),
+                "text/html; charset=utf-8",
+                None,
+            )
+            .await;
+        }
+        FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
+    }
+    async fn logging(&self, s: &mut Session, _e: Option<&Error>, ctx: &mut Context) {
+        let response = s.response_written();
+        let identity = ctx.route.as_ref().and_then(|r| r.identity.as_ref());
+        let mut record = json!({"level":"info","ts":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),"logger":"http.log.access","msg":"handled request","request":ctx.request,"bytes_read":s.body_bytes_read(),"user_id":"","duration":ctx.started.elapsed().as_secs_f64(),"size":s.body_bytes_sent(),"status":response.map(|r|r.status.as_u16()).unwrap_or(0),"resp_headers":response.map(|r|headers(&r.headers)).unwrap_or(json!({})),"logs_account_id":identity.map(|i|i.logs_account_id.as_str()).unwrap_or("0")});
+        if let Some(i) = identity {
+            record["namespace_id"] = json!(i.namespace_id);
+            record["service_id"] = json!(i.service_id);
+            record["service_name"] = json!(i.service_name);
+        }
+        if let Some(bucket) = &ctx.storage {
+            record["namespace_id"] = json!(bucket.namespace_id);
+            if !bucket.volume_id.is_empty() {
+                record["volume_id"] = json!(bucket.volume_id);
+                record["volume_name"] = json!(bucket.name);
+            }
+            record["logs_account_id"] = json!(bucket.logs_account_id);
+        }
+        println!("{record}");
+    }
+}

@@ -1,0 +1,121 @@
+syntax = "proto3";
+package angelcloud.storage.v1;
+option go_package = "angelcloud/backend/api/storage/v1;storagev1";
+
+// Policy synchronization shares the authenticated backend gRPC listener.
+service StorageControl {
+  rpc Watch(stream PolicyAck) returns (stream PolicyState);
+}
+// This service runs on a runner's registered private endpoint.
+service Storage {
+  rpc Execute(stream StorageRequest) returns (stream StorageResponse);
+}
+message PolicyAck {
+  string endpoint = 1;
+  string instance_id = 2;
+  string applied_revision = 3;
+  uint32 protocol_version = 4;
+}
+message PolicyState {
+  string runner_id = 1;
+  string instance_id = 2;
+  string revision = 3;
+  string session_id = 4;
+  int64 expires_unix_ms = 5;
+  string storage_domain = 6;
+  repeated Bucket buckets = 7;
+  repeated Credential credentials = 8;
+  repeated EdgeTrust edges = 9;
+  uint32 protocol_version = 10;
+}
+message Bucket {
+  string id = 1;
+  string namespace_id = 2;
+  string namespace_slug = 3;
+  string name = 4;
+  string runner_id = 5;
+  string endpoint = 6;
+  string instance_id = 7;
+  bool public = 8;
+  bool writable = 9;
+  string logs_account_id = 10;
+  int64 created_unix_ms = 11;
+}
+message Credential { string access_key_id = 1; string namespace_id = 2; string secret = 3; }
+message EdgeTrust { string edge_id = 1; string token = 2; }
+message Header { string name = 1; repeated string values = 2; }
+message SignedRequest {
+  string method = 1;
+  string authority = 2;
+  string escaped_path = 3;
+  string raw_query = 4;
+  repeated Header headers = 5;
+}
+enum Operation {
+  OP_UNSPECIFIED = 0;
+  OP_LIST = 1;
+  OP_HEAD = 2;
+  OP_GET = 3;
+  OP_PUT = 4;
+  OP_DELETE = 5;
+  OP_DELETE_MANY = 6;
+  OP_COPY = 7;
+  OP_MULTIPART_CREATE = 8;
+  OP_PART = 9;
+  OP_MULTIPART_COMPLETE = 10;
+  OP_MULTIPART_ABORT = 11;
+  OP_PARTS = 12;
+  OP_UPLOADS = 13;
+  OP_PART_COPY = 14;
+  OP_COPY_SOURCE = 15;
+}
+message Begin {
+  uint32 protocol_version = 1;
+  string runner_id = 2;
+  string instance_id = 3;
+  SignedRequest request = 4;
+  Operation operation = 5;
+  bytes control_xml = 6;
+}
+message StorageRequest {
+  oneof body {
+    Begin begin = 1;
+    bool execute = 2;
+    bytes data = 3;
+    bool end = 4;
+  }
+}
+message Admission {
+  string request_id = 1;
+  string namespace_id = 2;
+  string volume_id = 3;
+  string volume_name = 4;
+  string access_key_id = 5;
+  string action = 6;
+  string key = 7;
+  string logs_account_id = 8;
+}
+message Entry { string name = 1; string type = 2; int64 size = 3; int64 modified_unix_ms = 4; }
+message Part { int32 number = 1; string etag = 2; }
+message Result {
+  int32 status = 1;
+  string code = 2;
+  string message = 3;
+  string etag = 4;
+  int64 size = 5;
+  int64 total_size = 6;
+  int64 offset = 7;
+  int64 modified_unix_ms = 8;
+  string upload_id = 9;
+  repeated Entry entries = 10;
+  repeated Part parts = 11;
+  string next = 12;
+}
+message StorageResponse {
+  oneof body {
+    Admission ready = 1;
+    Result result = 2;
+    bytes data = 3;
+    bool end = 4;
+  }
+}

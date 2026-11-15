@@ -1,0 +1,210 @@
+use crate::{
+    Options,
+    proto::{AcmeChallengeRequest, ReportRequest, WatchRequest, edge_client::EdgeClient},
+    state::State,
+};
+use anyhow::{Context, Result, bail};
+use std::{sync::Arc, time::Duration};
+use tonic::{
+    Request,
+    transport::{Certificate, ClientTlsConfig, Endpoint},
+};
+
+#[derive(Clone)]
+pub struct ChallengeClient {
+    client: EdgeClient<tonic::transport::Channel>,
+    edge_id: String,
+    token: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
+pub async fn challenge(
+    state: &State,
+    hostname: &str,
+    token: &str,
+) -> std::result::Result<String, tonic::Status> {
+    let mut connection = state
+        .challenge_client
+        .read()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| tonic::Status::unavailable("backend connection unavailable"))?;
+    let mut request = Request::new(AcmeChallengeRequest {
+        edge_id: connection.edge_id,
+        hostname: hostname.to_string(),
+        token: token.to_string(),
+    });
+    request
+        .metadata_mut()
+        .insert("authorization", connection.token);
+    request.set_timeout(Duration::from_secs(3));
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        connection.client.get_acme_challenge(request),
+    )
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("challenge lookup timed out"))??;
+    Ok(response.into_inner().key_authorization)
+}
+
+pub async fn run(
+    state: Arc<State>,
+    options: Options,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut backoff = 1;
+    loop {
+        let result = tokio::select! {_ = stop.changed()=>return, result=watch(state.clone(),&options)=>result};
+        if let Err(err) = result {
+            eprintln!("kproxy control connection unavailable: {err}");
+        }
+        tokio::select! {_ = stop.changed()=>return,_=tokio::time::sleep(Duration::from_secs(backoff))=>{}}
+        backoff = (backoff * 2).min(30);
+    }
+}
+fn control_endpoint(options: &Options) -> Result<Endpoint> {
+    let address = if options.backend.contains("://") {
+        options.backend.clone()
+    } else {
+        format!("http://{}", options.backend)
+    };
+    let uri: http::Uri = address.parse()?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        bail!("control connection must use HTTP or HTTPS")
+    }
+    let mut endpoint = Endpoint::from_shared(address)?
+        .connect_timeout(Duration::from_secs(10))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(10));
+    if uri.scheme_str() == Some("https") {
+        let mut tls = ClientTlsConfig::new().with_native_roots();
+        if let Some(path) = &options.ca_file {
+            tls = tls.ca_certificate(Certificate::from_pem(std::fs::read(path)?));
+        }
+        endpoint = endpoint.tls_config(tls)?;
+    }
+    Ok(endpoint)
+}
+async fn watch(state: Arc<State>, options: &Options) -> Result<()> {
+    let channel = control_endpoint(options)?.connect().await?;
+    let token: tonic::metadata::MetadataValue<_> = format!("Bearer {}", options.token)
+        .parse()
+        .context("invalid edge credential")?;
+    let mut client = EdgeClient::new(channel).max_decoding_message_size(32 * 1024 * 1024);
+    *state.challenge_client.write().unwrap() = Some(ChallengeClient {
+        client: client.clone(),
+        edge_id: options.edge_id.clone(),
+        token: token.clone(),
+    });
+    let mut req = Request::new(WatchRequest {
+        edge_id: options.edge_id.clone(),
+        protocol_version: 1,
+    });
+    req.metadata_mut().insert("authorization", token.clone());
+    let mut stream = client.watch(req).await?.into_inner();
+    loop {
+        let snapshot = tokio::time::timeout(Duration::from_secs(90), stream.message())
+            .await
+            .context("control stream stalled")??
+            .context("control stream closed")?;
+        let revision = snapshot.revision.clone();
+        let result = state.apply(snapshot);
+        let rejected = result.is_err();
+        if rejected {
+            eprintln!("kproxy rejected configuration");
+        }
+        let mut report = Request::new(ReportRequest {
+            edge_id: options.edge_id.clone(),
+            revision,
+            error: if rejected {
+                "invalid snapshot".into()
+            } else {
+                String::new()
+            },
+        });
+        report.metadata_mut().insert("authorization", token.clone());
+        let _ = tokio::time::timeout(Duration::from_secs(10), client.report(report)).await;
+    }
+}
+
+pub fn edge_id(state: &State) -> Option<String> {
+    state
+        .challenge_client
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.edge_id.clone())
+}
+pub async fn list_buckets(
+    state: &State,
+    request: &crate::storage_proto::SignedRequest,
+) -> Result<crate::proto::StorageListResponse> {
+    let mut connection = state
+        .challenge_client
+        .read()
+        .unwrap()
+        .clone()
+        .context("backend unavailable")?;
+    let mut req = Request::new(crate::proto::StorageListRequest {
+        edge_id: connection.edge_id,
+        method: request.method.clone(),
+        authority: request.authority.clone(),
+        escaped_path: request.escaped_path.clone(),
+        raw_query: request.raw_query.clone(),
+        headers: request
+            .headers
+            .iter()
+            .map(|h| crate::proto::StorageListHeader {
+                name: h.name.clone(),
+                values: h.values.clone(),
+            })
+            .collect(),
+    });
+    req.metadata_mut().insert("authorization", connection.token);
+    req.set_timeout(Duration::from_secs(3));
+    Ok(connection
+        .client
+        .list_storage_buckets(req)
+        .await?
+        .into_inner())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn explicit_plaintext_and_tls_endpoints() {
+        for (url, accepted) in [
+            ("10.67.67.1:7443", true),
+            ("backend.internal:7443", true),
+            ("http://10.67.67.1:7443", true),
+            ("http://backend.internal:7443", true),
+            ("http://[fd67::1]:7443", true),
+            ("https://backend.internal:7443", true),
+            ("ftp://backend.internal:7443", false),
+        ] {
+            let options = Options::try_parse_from([
+                "kproxy",
+                "--backend",
+                url,
+                "--edge-id",
+                "edge",
+                "--token",
+                "test-token",
+            ])
+            .unwrap();
+            assert_eq!(control_endpoint(&options).is_ok(), accepted, "{url}");
+        }
+    }
+
+    #[test]
+    fn default_backend_uses_plaintext() {
+        let options =
+            Options::try_parse_from(["kproxy", "--edge-id", "edge", "--token", "test-token"])
+                .unwrap();
+        assert_eq!(options.backend, "http://127.0.0.1:7443");
+        assert_eq!(
+            control_endpoint(&options).unwrap().uri().scheme_str(),
+            Some("http")
+        );
+    }
+}
