@@ -6,8 +6,8 @@ use std::sync::Arc;
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     anyhow::ensure!(
-        args.len() == 5,
-        "usage: h3-get <ip:port> <hostname> <path> <ca.pem>"
+        args.len() >= 5,
+        "usage: h3-get <ip:port> <hostname> <path> <ca.pem> [cookie-value ...]"
     );
     let mut roots = rustls::RootCertStore::empty();
     for c in rustls_pemfile::certs(&mut std::fs::read(&args[4])?.as_slice()) {
@@ -36,9 +36,11 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
-    let request = http::Request::builder()
-        .uri(format!("https://{}{}", args[2], args[3]))
-        .body(())?;
+    let mut request = http::Request::builder().uri(format!("https://{}{}", args[2], args[3]));
+    for cookie in &args[5..] {
+        request = request.header(http::header::COOKIE, cookie);
+    }
+    let request = request.body(())?;
     let mut stream = client.send_request(request).await?;
     stream.finish().await?;
     let response = stream.recv_response().await?;

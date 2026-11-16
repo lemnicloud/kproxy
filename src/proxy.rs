@@ -47,6 +47,39 @@ impl Drop for Context {
         }
     }
 }
+
+// HTTP/2 and HTTP/3 can split Cookie for compression. HTTP/1 upstreams need one
+// field joined with "; " (RFC 9113 §8.2.3 / RFC 9114 §4.2.1), not comma folding.
+pub(crate) fn coalesce_cookies(
+    headers: &mut http::HeaderMap,
+) -> std::result::Result<(), http::header::InvalidHeaderValue> {
+    if let Some(value) = combined_cookie(headers)? {
+        headers.insert(http::header::COOKIE, value);
+    }
+    Ok(())
+}
+
+fn combined_cookie(
+    headers: &http::HeaderMap,
+) -> std::result::Result<Option<http::HeaderValue>, http::header::InvalidHeaderValue> {
+    let values = headers.get_all(http::header::COOKIE);
+    if values.iter().count() < 2 {
+        return Ok(None);
+    }
+    let mut combined = Vec::new();
+    let mut sensitive = false;
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            combined.extend_from_slice(b"; ");
+        }
+        combined.extend_from_slice(value.as_bytes());
+        sensitive |= value.is_sensitive();
+    }
+    let mut value = http::HeaderValue::from_bytes(&combined)?;
+    value.set_sensitive(sensitive);
+    Ok(Some(value))
+}
+
 fn headers(headers: &http::HeaderMap) -> Value {
     let mut map = serde_json::Map::new();
     for name in headers.keys() {
@@ -498,6 +531,11 @@ impl ProxyHttp for Proxy {
         req: &mut RequestHeader,
         ctx: &mut Context,
     ) -> Result<()> {
+        if let Some(cookie) =
+            combined_cookie(&req.headers).map_err(|_| Error::new(ErrorType::HTTPStatus(400)))?
+        {
+            req.insert_header("Cookie", cookie)?;
+        }
         req.insert_header("X-Real-IP", ctx.client_ip.to_string())?;
         req.insert_header("X-Forwarded-For", ctx.client_ip.to_string())?;
         req.insert_header("X-Forwarded-Proto", if ctx.tls { "https" } else { "http" })?;
@@ -652,5 +690,63 @@ impl ProxyHttp for Proxy {
             record["logs_account_id"] = json!(bucket.logs_account_id);
         }
         println!("{record}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::coalesce_cookies;
+    use http::{
+        HeaderMap, HeaderValue,
+        header::{COOKIE, SET_COOKIE},
+    };
+
+    #[test]
+    fn split_cookies_keep_all_values_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            COOKIE,
+            HeaderValue::from_static("session=first; theme=dark"),
+        );
+        headers.append(
+            COOKIE,
+            HeaderValue::from_static("wordpress_test_cookie=WP%20Cookie%20check"),
+        );
+        let mut last = HeaderValue::from_static("session=last");
+        last.set_sensitive(true);
+        headers.append(COOKIE, last);
+        headers.append(SET_COOKIE, HeaderValue::from_static("one=1; Path=/"));
+        headers.append(SET_COOKIE, HeaderValue::from_static("two=2; Path=/"));
+        coalesce_cookies(&mut headers).unwrap();
+        assert_eq!(headers.get_all(COOKIE).iter().count(), 1);
+        assert_eq!(
+            headers[COOKIE],
+            "session=first; theme=dark; wordpress_test_cookie=WP%20Cookie%20check; session=last"
+        );
+        assert!(headers[COOKIE].is_sensitive());
+        assert_eq!(headers.get_all(SET_COOKIE).iter().count(), 2);
+        let once = headers.clone();
+        coalesce_cookies(&mut headers).unwrap();
+        assert_eq!(headers, once);
+    }
+
+    #[test]
+    fn absent_or_single_cookie_is_unchanged() {
+        let mut headers = HeaderMap::new();
+        coalesce_cookies(&mut headers).unwrap();
+        assert!(!headers.contains_key(COOKIE));
+        headers.insert(COOKIE, HeaderValue::from_static("opaque=one,two; other=x"));
+        let original = headers.clone();
+        coalesce_cookies(&mut headers).unwrap();
+        assert_eq!(headers, original);
+    }
+
+    #[test]
+    fn cookie_values_are_not_parsed_or_decoded() {
+        let mut headers = HeaderMap::new();
+        headers.append(COOKIE, HeaderValue::from_bytes(b"opaque=\x80").unwrap());
+        headers.append(COOKIE, HeaderValue::from_static("encoded=%3B%20"));
+        coalesce_cookies(&mut headers).unwrap();
+        assert_eq!(headers[COOKIE].as_bytes(), b"opaque=\x80; encoded=%3B%20");
     }
 }

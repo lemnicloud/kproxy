@@ -69,6 +69,12 @@ ACME challenge responses are fetched directly from the backend through an
 authenticated gRPC call. The edge does not proxy console/API or S3 requests to
 the backend; `console_upstream` has been removed from the edge collection.
 
+Split request `Cookie` fields are joined in order with `; ` before forwarding to
+HTTP/1.1 upstreams and before HTTP/3 crosses the loopback bridge. Cookie values
+remain opaque. Response `Set-Cookie` fields stay separate, and both directions
+remain redacted in access logs. Rebuild and restart the edge binary to publish
+changes to this behavior; application images and runtimes do not need rebuilding.
+
 The UI and `edge_configs` records are unchanged. kproxy intentionally ignores
 those configurations, including cache and WAF toggles.
 
@@ -79,11 +85,12 @@ client-IP trust and embedded pages. Build `cargo build --examples`, then run in
 `backend/`:
 
 ```sh
-KPROXY_TEST_BINARY=../kproxy/target/debug/kproxy \
-KPROXY_H3_TEST_BINARY=../kproxy/target/debug/examples/h3-get \
+KPROXY_TEST_BINARY="$PWD/../kproxy/target/debug/kproxy" \
+KPROXY_H3_TEST_BINARY="$PWD/../kproxy/target/debug/examples/h3-get" \
 go test ./internal/platform -run '^TestKproxy' -count=1
 ```
 
 This exercises a real gRPC connection and proxy process, upstream routing, HTTP,
-TLS, HTTP/3 with certificate verification, streaming, headers, log redaction and
+TLS, HTTP/3 with certificate verification, split Cookie forwarding, separate
+Set-Cookie responses, streaming, headers, log redaction and
 backend-outage behavior. The test uses a private test CA, never public ACME.

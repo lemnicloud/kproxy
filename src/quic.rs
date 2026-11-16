@@ -182,6 +182,7 @@ async fn forward(
         }
     }));
     let mut headers = parts.headers;
+    crate::proxy::coalesce_cookies(&mut headers)?;
     for name in [
         "connection",
         "transfer-encoding",
