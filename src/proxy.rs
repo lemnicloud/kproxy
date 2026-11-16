@@ -148,10 +148,11 @@ async fn reply(
     defaults(state, &mut response, ctx.tls)?;
     response.insert_header("Content-Type", content_type)?;
     response.insert_header("Content-Length", body.len().to_string())?;
-    if s.req_header()
-        .uri
-        .path()
-        .starts_with("/.well-known/acme-challenge/")
+    if status == 403
+        || s.req_header()
+            .uri
+            .path()
+            .starts_with("/.well-known/acme-challenge/")
     {
         response.insert_header("Cache-Control", "no-store")?;
     }
@@ -175,6 +176,9 @@ pub fn not_found() -> &'static str {
 }
 pub fn unavailable() -> &'static str {
     include_str!("../html/5xx.html")
+}
+pub fn forbidden() -> &'static str {
+    include_str!("../html/403.html")
 }
 
 #[async_trait]
@@ -465,13 +469,17 @@ impl ProxyHttp for Proxy {
                 ctx,
                 status,
                 if status == 403 {
-                    "Forbidden\n"
+                    forbidden()
                 } else if status == 413 {
                     "Request body exceeds inspection limit\n"
                 } else {
                     "Security inspection unavailable\n"
                 },
-                "text/plain; charset=utf-8",
+                if status == 403 {
+                    "text/html; charset=utf-8"
+                } else {
+                    "text/plain; charset=utf-8"
+                },
                 None,
             )
             .await;

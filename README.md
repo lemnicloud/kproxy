@@ -95,11 +95,13 @@ requires a backend snapshot before becoming ready.
 
 ## Pages
 
-Edit `html/4xx.html` (unknown host), `html/5xx.html` (unavailable/upstream error),
+Edit `html/4xx.html` (unknown host), `html/403.html` (service security denial),
+`html/5xx.html` (unavailable/upstream error),
 and `html/secret.txt` (the exact `/.well-known/secret.txt` response). They are
 compiled into the binary with `include_str!`; rebuild to publish edits. The HTML
 is ordinary UTF-8, not a JSON-escaped string. Application-generated error responses
-pass through; only proxy-generated errors use the unavailable page.
+pass through. CrowdSec IP bans and AppSec denials use the forbidden page with
+HTTP 403 and `Cache-Control: no-store`; S3 keeps its XML error responses.
 
 ## FreeBSD service
 
