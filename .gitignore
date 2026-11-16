@@ -1,3 +1,4 @@
 /target/
 .env
 *.key
+__pycache__/

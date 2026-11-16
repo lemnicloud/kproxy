@@ -19,6 +19,53 @@ Deploy only the built binary to production. FreeBSD uses its existing base OpenS
 `make proto-check` checks for drift. Run `make proto` in the backend to regenerate
 its Go bindings after changing both copies.
 
+## Deploy an existing edge
+
+From this directory:
+
+```sh
+make deploy
+```
+
+This builds a fresh FreeBSD amd64 release binary locally, uploads it to
+`edge.lemniskett.moe`, backs up the installed binary/playbook/rc script under
+`/data/srv/apps/kproxy.service/data/backup-<UTC time>.<suffix>/`, and installs the
+binary with an atomic rename. It runs the existing Ansible playbook with sudo,
+checks service status and waits for `/readyz`. Credentials stay in the existing
+remote `env`; no credentials are copied or printed. SSH and passwordless sudo,
+Ansible and the configured edge environment must already exist on the host.
+The helper never installs a compiler on production or loads PF rules.
+
+On macOS, prepare the local build tools once:
+
+```sh
+brew install llvm lld cmake protobuf
+rustup target add x86_64-unknown-freebsd
+```
+
+The first cross-build downloads the FreeBSD `base.txz`, verifies its SHA-256
+against the release MANIFEST and caches only its build headers/libraries under
+`${XDG_CACHE_HOME:-$HOME/.cache}/angelcloud/kproxy/`. Subsequent builds reuse it.
+Defaults are `TARGET=x86_64-unknown-freebsd` and `FREEBSD_RELEASE=15.1-RELEASE`.
+Use `make build-freebsd` to build without contacting the edge. `make build`
+continues to produce a native release binary for local development.
+
+Override `HOST`, `APP`, `TARGET`, `FREEBSD_RELEASE`, `SYSROOT` or
+`CARGO_TARGET_DIR` when needed. Cross-tool overrides are `CLANG`, `LLD` and
+`LLVM_AR` environment variables. For an already-built executable, explicitly use:
+
+```sh
+make deploy-prebuilt BINARY=/absolute/path/to/kproxy HOST=edge.lemniskett.moe
+```
+
+The prebuilt target validates the FreeBSD ELF architecture before connecting and
+checks the remote OS/architecture before replacing files. It never deploys a
+native macOS/Linux executable. A failed upload/playbook/readiness check returns
+failure; the previous files remain in the printed backup directory. Temporary
+upload files are cleaned on success and failure. `make -n deploy` previews the
+commands without building or connecting. `make test-deploy` runs isolated
+orchestration tests with Python 3 and mock SSH/SCP, without contacting production.
+
 ## Run
 
 Provide `KPROXY_EDGE_ID` and `KPROXY_TOKEN` in the environment. `KPROXY_BACKEND`
