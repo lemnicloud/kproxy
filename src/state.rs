@@ -38,6 +38,7 @@ impl Default for Upstream {
     }
 }
 pub struct State {
+    pub crowdsec: Arc<crate::crowdsec::CrowdSec>,
     pub storage_clients: std::sync::Mutex<HashMap<String, tonic::transport::Channel>>,
     pub config: ArcSwapOption<Config>,
     pub challenge_client: std::sync::RwLock<Option<crate::control::ChallengeClient>>,
@@ -50,6 +51,7 @@ pub struct State {
 impl State {
     pub fn new(token: String, quic_port: u16) -> Self {
         Self {
+            crowdsec: Arc::new(crate::crowdsec::CrowdSec::disabled()),
             storage_clients: Default::default(),
             config: ArcSwapOption::empty(),
             challenge_client: std::sync::RwLock::new(None),
@@ -73,6 +75,27 @@ impl State {
             http::HeaderName::from_bytes(header.as_bytes())?;
         }
         for r in &snapshot.routes {
+            if let Some(p) = &r.traffic {
+                if r.response_status != 0
+                    || r.identity.as_ref().is_none_or(|i| i.service_id.is_empty())
+                {
+                    bail!("traffic policy requires a service route")
+                }
+                let caps = self.crowdsec.capabilities();
+                if (p.crowdsec_ip && !caps.iter().any(|c| c == "crowdsec_ip"))
+                    || (p.appsec && !caps.iter().any(|c| c == "appsec"))
+                {
+                    bail!("service traffic capability unavailable")
+                }
+                if !matches!(p.failure_action.as_str(), "allow" | "block")
+                    || (p.appsec
+                        && (!(1..=65536).contains(&p.body_limit_bytes)
+                            || !(10..=5000).contains(&p.timeout_ms)
+                            || !matches!(p.oversize_action.as_str(), "reject" | "headers_only")))
+                {
+                    bail!("invalid service traffic policy")
+                }
+            }
             if r.hosts.is_empty() {
                 bail!("route has no host")
             }

@@ -7,7 +7,7 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     anyhow::ensure!(
         args.len() >= 5,
-        "usage: h3-get <ip:port> <hostname> <path> <ca.pem> [cookie-value ...]"
+        "usage: h3-get <ip:port> <hostname> <path> <ca.pem> [cookie-value ...] [--body value]"
     );
     let mut roots = rustls::RootCertStore::empty();
     for c in rustls_pemfile::certs(&mut std::fs::read(&args[4])?.as_slice()) {
@@ -36,12 +36,29 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
+    let body_flag = args[5..]
+        .iter()
+        .position(|arg| arg == "--body")
+        .map(|i| i + 5);
+    let body = body_flag.and_then(|i| args.get(i + 1));
+    anyhow::ensure!(
+        body_flag.is_none() || body.is_some(),
+        "--body needs a value"
+    );
     let mut request = http::Request::builder().uri(format!("https://{}{}", args[2], args[3]));
-    for cookie in &args[5..] {
+    if let Some(body) = body {
+        request = request.method("POST").header("content-length", body.len());
+    }
+    for cookie in &args[5..body_flag.unwrap_or(args.len())] {
         request = request.header(http::header::COOKIE, cookie);
     }
     let request = request.body(())?;
     let mut stream = client.send_request(request).await?;
+    if let Some(body) = body {
+        stream
+            .send_data(bytes::Bytes::copy_from_slice(body.as_bytes()))
+            .await?;
+    }
     stream.finish().await?;
     let response = stream.recv_response().await?;
     anyhow::ensure!(

@@ -39,6 +39,8 @@ pub struct Context {
     proto: String,
     storage: Option<crate::proto::StorageBucket>,
     s3: bool,
+    security: &'static str,
+    body_buffered: bool,
 }
 impl Drop for Context {
     fn drop(&mut self) {
@@ -83,7 +85,7 @@ fn combined_cookie(
 fn headers(headers: &http::HeaderMap) -> Value {
     let mut map = serde_json::Map::new();
     for name in headers.keys() {
-        if name.as_str().starts_with("x-kproxy-") {
+        if name.as_str().starts_with("x-kproxy-") || name.as_str().starts_with("x-crowdsec-") {
             continue;
         };
         let sensitive = matches!(
@@ -192,6 +194,8 @@ impl ProxyHttp for Proxy {
             proto: String::new(),
             storage: None,
             s3: false,
+            security: "off",
+            body_buffered: false,
         }
     }
     fn init_downstream_modules(&self, modules: &mut HttpModules) {
@@ -452,6 +456,26 @@ impl ProxyHttp for Proxy {
             )
             .await;
         }
+        if let Some(policy) = &route.traffic
+            && let Some(status) = self.protect_service(s, ctx, policy).await?
+        {
+            return reply(
+                &self.state,
+                s,
+                ctx,
+                status,
+                if status == 403 {
+                    "Forbidden\n"
+                } else if status == 413 {
+                    "Request body exceeds inspection limit\n"
+                } else {
+                    "Security inspection unavailable\n"
+                },
+                "text/plain; charset=utf-8",
+                None,
+            )
+            .await;
+        }
         if !route.redirect_host.is_empty() || route.https_only && !ctx.tls {
             let location = format!(
                 "https://{}{}",
@@ -541,6 +565,18 @@ impl ProxyHttp for Proxy {
         req.insert_header("X-Forwarded-Proto", if ctx.tls { "https" } else { "http" })?;
         if let Some(host) = ctx.request["host"].as_str() {
             req.insert_header("X-Forwarded-Host", host)?;
+        }
+        if ctx.body_buffered {
+            req.remove_header("Expect");
+        }
+        let security_headers = req
+            .headers
+            .keys()
+            .filter(|n| n.as_str().starts_with("x-crowdsec-"))
+            .cloned()
+            .collect::<Vec<_>>();
+        for name in security_headers {
+            req.remove_header(&name);
         }
         req.remove_header("X-Angel-Service-Id");
         req.remove_header("X-Angel-Service-Name");
@@ -676,6 +712,7 @@ impl ProxyHttp for Proxy {
         let response = s.response_written();
         let identity = ctx.route.as_ref().and_then(|r| r.identity.as_ref());
         let mut record = json!({"level":"info","ts":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),"logger":"http.log.access","msg":"handled request","request":ctx.request,"bytes_read":s.body_bytes_read(),"user_id":"","duration":ctx.started.elapsed().as_secs_f64(),"size":s.body_bytes_sent(),"status":response.map(|r|r.status.as_u16()).unwrap_or(0),"resp_headers":response.map(|r|headers(&r.headers)).unwrap_or(json!({})),"logs_account_id":identity.map(|i|i.logs_account_id.as_str()).unwrap_or("0")});
+        record["security"] = json!(ctx.security);
         if let Some(i) = identity {
             record["namespace_id"] = json!(i.namespace_id);
             record["service_id"] = json!(i.service_id);
@@ -690,6 +727,126 @@ impl ProxyHttp for Proxy {
             record["logs_account_id"] = json!(bucket.logs_account_id);
         }
         println!("{record}");
+    }
+}
+
+impl Proxy {
+    async fn protect_service(
+        &self,
+        s: &mut Session,
+        ctx: &mut Context,
+        p: &crate::proto::TrafficPolicy,
+    ) -> Result<Option<u16>> {
+        let engine = &self.state.crowdsec;
+        let failure = |ctx: &mut Context| {
+            ctx.security = "error";
+            engine.failures.fetch_add(1, Ordering::Relaxed);
+            if p.failure_action == "block" {
+                Some(503)
+            } else {
+                None
+            }
+        };
+        if p.crowdsec_ip {
+            match engine.decision(ctx.client_ip) {
+                Some(true) => {
+                    ctx.security = "ip_ban";
+                    engine.blocked.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(403));
+                }
+                Some(false) => ctx.security = "allow",
+                None => {
+                    if let Some(status) = failure(ctx) {
+                        return Ok(Some(status));
+                    }
+                }
+            }
+        }
+        if !p.appsec {
+            return Ok(None);
+        }
+        let Ok(_permit) = engine.permits.try_acquire() else {
+            return Ok(failure(ctx));
+        };
+        let body = if s.is_body_empty() {
+            Bytes::new()
+        } else {
+            let length = s
+                .req_header()
+                .headers
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok());
+            if length.is_none_or(|n| n > p.body_limit_bytes as usize) {
+                if p.oversize_action == "reject" {
+                    ctx.security = "body_limit";
+                    return Ok(Some(413));
+                }
+                ctx.security = "headers_only";
+                Bytes::new()
+            } else {
+                if s.req_header()
+                    .headers
+                    .get("expect")
+                    .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+                {
+                    s.write_continue_response().await?;
+                }
+                s.enable_retry_buffering();
+                let read = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut size = 0;
+                    while let Some(chunk) = s.read_request_body().await? {
+                        size += chunk.len();
+                        if size > p.body_limit_bytes as usize || s.retry_buffer_truncated() {
+                            return Err(Error::new(ErrorType::HTTPStatus(413)));
+                        }
+                    }
+                    Ok::<_, Box<Error>>(s.get_retry_buffer().unwrap_or_default())
+                })
+                .await;
+                match read {
+                    Ok(Ok(body)) => {
+                        ctx.body_buffered = true;
+                        body
+                    }
+                    Ok(Err(error)) => {
+                        ctx.security = "body_error";
+                        return Ok(Some(if matches!(error.etype, ErrorType::HTTPStatus(413)) {
+                            413
+                        } else {
+                            400
+                        }));
+                    }
+                    Err(_) => {
+                        ctx.security = "body_timeout";
+                        return Ok(Some(408));
+                    }
+                }
+            }
+        };
+        match engine
+            .inspect(
+                s.req_header(),
+                ctx.client_ip,
+                &ctx.proto,
+                body,
+                p.timeout_ms,
+            )
+            .await
+        {
+            Ok(true) => {
+                if ctx.security != "headers_only" {
+                    ctx.security = "allow"
+                };
+                Ok(None)
+            }
+            Ok(false) => {
+                ctx.security = "appsec_ban";
+                engine.blocked.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(403))
+            }
+            Err(_) => Ok(failure(ctx)),
+        }
     }
 }
 

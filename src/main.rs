@@ -1,6 +1,7 @@
 mod activity;
 mod compression;
 mod control;
+mod crowdsec;
 mod proxy;
 mod quic;
 mod s3;
@@ -22,6 +23,8 @@ use std::{net::SocketAddr, sync::Arc};
 pub struct Options {
     #[arg(long, env = "KPROXY_BACKEND", default_value = "http://127.0.0.1:7443")]
     backend: String,
+    #[command(flatten)]
+    security: crowdsec::Options,
     #[arg(long, env = "KPROXY_EDGE_ID")]
     edge_id: String,
     #[arg(long, env = "KPROXY_TOKEN", hide_env_values = true)]
@@ -58,7 +61,9 @@ fn main() -> anyhow::Result<()> {
     let mut token = [0u8; 32];
     openssl::rand::rand_bytes(&mut token)?;
     let token = token.iter().map(|b| format!("{b:02x}")).collect();
-    let state = Arc::new(State::new(token, options.quic.port()));
+    let mut state = State::new(token, options.quic.port());
+    state.crowdsec = Arc::new(crowdsec::CrowdSec::new(options.security.clone())?);
+    let state = Arc::new(state);
     let mut server = Server::new(None)?;
     if let Some(config) = Arc::get_mut(&mut server.configuration) {
         config.grace_period_seconds = Some(1);
@@ -114,10 +119,11 @@ impl pingora::services::background::BackgroundService for Background {
             self.options.clone(),
             rx.clone(),
         ));
+        let crowdsec = tokio::spawn(self.state.crowdsec.clone().run(rx.clone()));
         let admin = tokio::spawn(admin(self.state.clone(), self.options.admin, rx));
         let _ = shutdown.changed().await;
         let _ = tx.send(true);
-        let _ = tokio::join!(control, quic, admin);
+        let _ = tokio::join!(control, quic, admin, crowdsec);
     }
 }
 async fn admin(
@@ -173,7 +179,7 @@ async fn admin_request(mut socket: tokio::net::TcpStream, state: Arc<State>) {
     let storage_ready = storage_buckets > 0 && storage_expires > now;
     let (status,content_type,body)=match path {
   "/metrics"=>("200 OK","text/plain; version=0.0.4",format!("# TYPE kproxy_requests_total counter\nkproxy_requests_total {requests}\n# TYPE kproxy_ready gauge\nkproxy_ready {}\n# TYPE kproxy_http3_ready gauge\nkproxy_http3_ready {}\n",u8::from(ready),u8::from(quic))),
-  "/"|"/readyz"=>(if ready{"200 OK"}else{"503 Service Unavailable"},"application/json",serde_json::json!({"ready":ready,"revision":config.as_ref().map(|c|&c.snapshot.revision),"http3":quic,"requests":requests,"storage_buckets":storage_buckets,"storage_ready":storage_ready,"storage_expires_unix_ms":storage_expires}).to_string()),
+  "/"|"/readyz"=>(if ready{"200 OK"}else{"503 Service Unavailable"},"application/json",serde_json::json!({"ready":ready,"revision":config.as_ref().map(|c|&c.snapshot.revision),"http3":quic,"requests":requests,"traffic_capabilities":state.crowdsec.capabilities(),"security_blocked":state.crowdsec.blocked.load(std::sync::atomic::Ordering::Relaxed),"security_errors":state.crowdsec.failures.load(std::sync::atomic::Ordering::Relaxed),"storage_buckets":storage_buckets,"storage_ready":storage_ready,"storage_expires_unix_ms":storage_expires}).to_string()),
   "/healthz"=>("200 OK","application/json","{\"alive\":true}".into()),
   _=>("404 Not Found","text/plain","Not found\n".into()),
  };

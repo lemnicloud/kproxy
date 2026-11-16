@@ -122,8 +122,11 @@ remain opaque. Response `Set-Cookie` fields stay separate, and both directions
 remain redacted in access logs. Rebuild and restart the edge binary to publish
 changes to this behavior; application images and runtimes do not need rebuilding.
 
-The UI and `edge_configs` records are unchanged. kproxy intentionally ignores
-those configurations, including cache and WAF toggles.
+Public Traffic uses typed operator profiles from `edge_configs`. Native
+`crowdsec_ip` and `appsec` profiles compile to service-only HTTP policy. Legacy
+Caddy payloads remain inert and selected legacy entries are removable in the UI.
+See [service traffic](../docs/service-traffic.md) for profile options, environment
+variables, capability rollout, body limits, and failure behavior.
 
 ## Verification
 

@@ -7,7 +7,7 @@ service Edge {
   rpc GetACMEChallenge(ACMEChallengeRequest) returns (ACMEChallengeResponse);
   rpc ListStorageBuckets(StorageListRequest) returns (StorageListResponse);
 }
-message WatchRequest { string edge_id = 1; uint32 protocol_version = 2; }
+message WatchRequest { string edge_id = 1; uint32 protocol_version = 2; repeated string traffic_capabilities = 3; }
 message ReportRequest { string edge_id = 1; string revision = 2; string error = 3; }
 message ReportResponse {}
 message ACMEChallengeRequest { string edge_id = 1; string hostname = 2; string token = 3; }
@@ -42,6 +42,7 @@ message Route {
   bool https_only = 8;
   string response_body = 9;
   uint32 response_status = 10;
+  TrafficPolicy traffic = 11;
 }
 message Certificate {
   repeated string names = 1;
@@ -65,3 +66,14 @@ message StorageBucket {
 message StorageListHeader { string name=1; repeated string values=2; }
 message StorageListRequest { string edge_id=1; string method=2; string authority=3; string escaped_path=4; string raw_query=5; repeated StorageListHeader headers=6; }
 message StorageListResponse { int32 status=1; string code=2; repeated StorageBucket buckets=3; string namespace_id=4; string logs_account_id=5; }
+
+
+// Service HTTP policy. Credentials/endpoints stay in the edge environment.
+message TrafficPolicy {
+ bool crowdsec_ip = 1;
+ bool appsec = 2;
+ uint32 body_limit_bytes = 3;
+ uint32 timeout_ms = 4;
+ string failure_action = 5;
+ string oversize_action = 6;
+}
