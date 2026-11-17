@@ -43,6 +43,7 @@ message Route {
   string response_body = 9;
   uint32 response_status = 10;
   TrafficPolicy traffic = 11;
+  bool anubis_enabled = 12;
 }
 message Certificate {
   repeated string names = 1;

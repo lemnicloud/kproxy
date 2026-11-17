@@ -41,6 +41,7 @@ pub struct Context {
     s3: bool,
     security: &'static str,
     body_buffered: bool,
+    anubis_proxy: bool,
 }
 impl Drop for Context {
     fn drop(&mut self) {
@@ -149,6 +150,7 @@ async fn reply(
     response.insert_header("Content-Type", content_type)?;
     response.insert_header("Content-Length", body.len().to_string())?;
     if status == 403
+        || status == 303
         || s.req_header()
             .uri
             .path()
@@ -200,6 +202,7 @@ impl ProxyHttp for Proxy {
             s3: false,
             security: "off",
             body_buffered: false,
+            anubis_proxy: false,
         }
     }
     fn init_downstream_modules(&self, modules: &mut HttpModules) {
@@ -460,6 +463,74 @@ impl ProxyHttp for Proxy {
             )
             .await;
         }
+        if route.anubis_enabled {
+            let anubis = self
+                .state
+                .anubis
+                .as_ref()
+                .ok_or_else(|| Error::new(ErrorType::HTTPStatus(502)))?;
+            if path.starts_with("/.within.website/") {
+                // Route challenge assets/API through the normal streaming proxy.
+                // Never strip a customer path prefix or redirect to another host.
+                let mut challenge = route.clone();
+                challenge.upstreams = vec![anubis.address.to_string()];
+                challenge.path.clear();
+                challenge.strip_path = false;
+                challenge.redirect_host.clear();
+                challenge.https_only = false;
+                ctx.route = Some(challenge);
+                ctx.anubis_proxy = true;
+                ctx.security = "anubis_challenge";
+                return Ok(false);
+            }
+            let authority = ctx.request["host"].as_str().unwrap_or(&host);
+            let status = anubis
+                .check(s.req_header(), authority, ctx.client_ip, ctx.tls)
+                .await
+                .map_err(|e| {
+                    Error::explain(
+                        ErrorType::HTTPStatus(if e.is_timeout() { 504 } else { 502 }),
+                        "Anubis authentication unavailable",
+                    )
+                })?;
+            match status {
+                200..=299 => {
+                    ctx.security = "anubis_allow";
+                }
+                401 => {
+                    ctx.security = "anubis_challenge";
+                    return reply(
+                        &self.state,
+                        s,
+                        ctx,
+                        303,
+                        "",
+                        "text/plain",
+                        Some(crate::anubis::challenge_location(&s.req_header().uri)),
+                    )
+                    .await;
+                }
+                403 => {
+                    ctx.security = "anubis_deny";
+                    return reply(
+                        &self.state,
+                        s,
+                        ctx,
+                        403,
+                        forbidden(),
+                        "text/html; charset=utf-8",
+                        None,
+                    )
+                    .await;
+                }
+                _ => {
+                    return Error::e_explain(
+                        ErrorType::HTTPStatus(502),
+                        "Unexpected Anubis authentication response",
+                    );
+                }
+            }
+        }
         if let Some(policy) = &route.traffic
             && let Some(status) = self.protect_service(s, ctx, policy).await?
         {
@@ -567,6 +638,12 @@ impl ProxyHttp for Proxy {
             combined_cookie(&req.headers).map_err(|_| Error::new(ErrorType::HTTPStatus(400)))?
         {
             req.insert_header("Cookie", cookie)?;
+        }
+        if ctx.anubis_proxy {
+            req.remove_header("X-Original-URI");
+            if let Some(host) = ctx.request["host"].as_str() {
+                req.insert_header("Host", host)?;
+            }
         }
         req.insert_header("X-Real-IP", ctx.client_ip.to_string())?;
         req.insert_header("X-Forwarded-For", ctx.client_ip.to_string())?;

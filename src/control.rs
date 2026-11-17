@@ -97,7 +97,7 @@ async fn watch(state: Arc<State>, options: &Options) -> Result<()> {
     let mut req = Request::new(WatchRequest {
         edge_id: options.edge_id.clone(),
         protocol_version: 1,
-        traffic_capabilities: state.crowdsec.capabilities(),
+        traffic_capabilities: state.traffic_capabilities(),
     });
     req.metadata_mut().insert("authorization", token.clone());
     let mut stream = client.watch(req).await?.into_inner();

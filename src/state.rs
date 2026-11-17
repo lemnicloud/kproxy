@@ -38,6 +38,7 @@ impl Default for Upstream {
     }
 }
 pub struct State {
+    pub anubis: Option<Arc<crate::anubis::Anubis>>,
     pub crowdsec: Arc<crate::crowdsec::CrowdSec>,
     pub storage_clients: std::sync::Mutex<HashMap<String, tonic::transport::Channel>>,
     pub config: ArcSwapOption<Config>,
@@ -51,6 +52,7 @@ pub struct State {
 impl State {
     pub fn new(token: String, quic_port: u16) -> Self {
         Self {
+            anubis: None,
             crowdsec: Arc::new(crate::crowdsec::CrowdSec::disabled()),
             storage_clients: Default::default(),
             config: ArcSwapOption::empty(),
@@ -61,6 +63,13 @@ impl State {
             bridge_token: token,
             quic_port,
         }
+    }
+    pub fn traffic_capabilities(&self) -> Vec<String> {
+        let mut caps = self.crowdsec.capabilities();
+        if self.anubis.is_some() {
+            caps.push("anubis".into());
+        }
+        caps
     }
     pub fn apply(&self, snapshot: Snapshot) -> Result<()> {
         if snapshot.protocol_version != 1 || snapshot.revision.len() != 64 {
@@ -75,6 +84,9 @@ impl State {
             http::HeaderName::from_bytes(header.as_bytes())?;
         }
         for r in &snapshot.routes {
+            if r.anubis_enabled && (self.anubis.is_none() || r.response_status != 0) {
+                bail!("Anubis unavailable or invalid route");
+            }
             if let Some(p) = &r.traffic {
                 if r.response_status != 0
                     || r.identity.as_ref().is_none_or(|i| i.service_id.is_empty())

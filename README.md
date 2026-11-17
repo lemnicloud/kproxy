@@ -146,3 +146,46 @@ This exercises a real gRPC connection and proxy process, upstream routing, HTTP,
 TLS, HTTP/3 with certificate verification, split Cookie forwarding, separate
 Set-Cookie responses, streaming, headers, log redaction and
 backend-outage behavior. The test uses a private test CA, never public ACME.
+
+## Anubis forward authentication
+
+`KPROXY_ANUBIS_ADDRESS` (or `--anubis-address`) configures the shared private
+Anubis **IP:port**, default `127.0.0.1:8923`. This is an HTTP connection; use a
+private address reachable from the ingress network namespace. On the production
+FreeBSD edge, the environment file is `/data/srv/apps/kproxy.service/env`.
+Anubis runs separately with `-target=` and `PUBLIC_URL` unset. Its policy must
+set `status_codes: { CHALLENGE: 200, DENY: 403 }`.
+
+The service record boolean `anubis_enabled` defaults false. The console exposes
+it under **Public traffic → Anubis bot protection**, or writers can PATCH
+`/api/collections/services/records/{id}` with `{"anubis_enabled":true}`. It applies
+immediately to the service address, active custom domains and its path routes.
+It is independent of CrowdSec profile selections. Private/worker services and S3
+have no public service route to protect.
+
+Platform domain verification and ACME run first. For enabled routes,
+`/.within.website/` and descendants stream directly to Anubis, with the customer
+Host, trusted X-Real-IP, original URI and all response Set-Cookie fields retained.
+Other requests use a bodyless GET to
+`/.within.website/x/cmd/anubis/api/check`. Only Cookie/User-Agent are copied;
+original method, URI including query, hostname and scheme are supplied in
+X-Forwarded-* headers. Client X-Original-URI is never copied into the check.
+Only 2xx permits the original request through the existing CrowdSec/application
+proxy. A 401 returns a no-store 303 to the same hostname's challenge page, with
+the complete original path/query percent-encoded as one `redir` parameter. A
+403 returns the ingress forbidden page. Other statuses/connection failures are
+502; the three-second authentication timeout is 504. Protection fails closed.
+
+A challenged first POST becomes a GET for the browser challenge. The visitor
+must submit the POST again after solving it; ingress never replays mutations.
+Deploy kproxy with the Anubis capability before enabling a service. Backend
+snapshots require that capability; old edges cannot accept an enabled policy.
+
+Verification: build a native proxy with `cargo build --locked`, then run from
+`../backend` with `KPROXY_TEST_BINARY=/absolute/path/to/kproxy/target/debug/kproxy
+go test ./internal/platform -run 'Test(AnubisServiceSettingSnapshotAndActivity|KproxyAnubisEndToEnd)$'`.
+The real-process test uses a mock Anubis to verify disabled/enabled services,
+service/custom hostnames, a cookie challenge round trip with nested query values,
+bodyless authentication and exact POST replay, 403 denial, unexpected auth
+status, timeout, connection refusal and domain-verification bypass. The snapshot
+and API test checks the false default, hostname coverage and activity attribution.

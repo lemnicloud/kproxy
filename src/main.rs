@@ -1,4 +1,5 @@
 mod activity;
+mod anubis;
 mod compression;
 mod control;
 mod crowdsec;
@@ -23,6 +24,8 @@ use std::{net::SocketAddr, sync::Arc};
 pub struct Options {
     #[arg(long, env = "KPROXY_BACKEND", default_value = "http://127.0.0.1:7443")]
     backend: String,
+    #[arg(long, env = "KPROXY_ANUBIS_ADDRESS", default_value = "127.0.0.1:8923")]
+    anubis_address: SocketAddr,
     #[command(flatten)]
     security: crowdsec::Options,
     #[arg(long, env = "KPROXY_EDGE_ID")]
@@ -63,6 +66,7 @@ fn main() -> anyhow::Result<()> {
     let token = token.iter().map(|b| format!("{b:02x}")).collect();
     let mut state = State::new(token, options.quic.port());
     state.crowdsec = Arc::new(crowdsec::CrowdSec::new(options.security.clone())?);
+    state.anubis = Some(Arc::new(anubis::Anubis::new(options.anubis_address)?));
     let state = Arc::new(state);
     let mut server = Server::new(None)?;
     if let Some(config) = Arc::get_mut(&mut server.configuration) {
@@ -179,7 +183,7 @@ async fn admin_request(mut socket: tokio::net::TcpStream, state: Arc<State>) {
     let storage_ready = storage_buckets > 0 && storage_expires > now;
     let (status,content_type,body)=match path {
   "/metrics"=>("200 OK","text/plain; version=0.0.4",format!("# TYPE kproxy_requests_total counter\nkproxy_requests_total {requests}\n# TYPE kproxy_ready gauge\nkproxy_ready {}\n# TYPE kproxy_http3_ready gauge\nkproxy_http3_ready {}\n",u8::from(ready),u8::from(quic))),
-  "/"|"/readyz"=>(if ready{"200 OK"}else{"503 Service Unavailable"},"application/json",serde_json::json!({"ready":ready,"revision":config.as_ref().map(|c|&c.snapshot.revision),"http3":quic,"requests":requests,"traffic_capabilities":state.crowdsec.capabilities(),"security_blocked":state.crowdsec.blocked.load(std::sync::atomic::Ordering::Relaxed),"security_errors":state.crowdsec.failures.load(std::sync::atomic::Ordering::Relaxed),"storage_buckets":storage_buckets,"storage_ready":storage_ready,"storage_expires_unix_ms":storage_expires}).to_string()),
+  "/"|"/readyz"=>(if ready{"200 OK"}else{"503 Service Unavailable"},"application/json",serde_json::json!({"ready":ready,"revision":config.as_ref().map(|c|&c.snapshot.revision),"http3":quic,"requests":requests,"traffic_capabilities":state.traffic_capabilities(),"security_blocked":state.crowdsec.blocked.load(std::sync::atomic::Ordering::Relaxed),"security_errors":state.crowdsec.failures.load(std::sync::atomic::Ordering::Relaxed),"storage_buckets":storage_buckets,"storage_ready":storage_ready,"storage_expires_unix_ms":storage_expires}).to_string()),
   "/healthz"=>("200 OK","application/json","{\"alive\":true}".into()),
   _=>("404 Not Found","text/plain","Not found\n".into()),
  };
