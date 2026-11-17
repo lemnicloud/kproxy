@@ -156,12 +156,20 @@ FreeBSD edge, the environment file is `/data/srv/apps/kproxy.service/env`.
 Anubis runs separately with `-target=` and `PUBLIC_URL` unset. Its policy must
 set `status_codes: { CHALLENGE: 200, DENY: 403 }`.
 
-The service record boolean `anubis_enabled` defaults false. The console exposes
-it under **Public traffic → Anubis bot protection**, or writers can PATCH
-`/api/collections/services/records/{id}` with `{"anubis_enabled":true}`. It applies
-immediately to the service address, active custom domains and its path routes.
-It is independent of CrowdSec profile selections. Private/worker services and S3
-have no public service route to protect.
+Anubis is an `edge_configs` profile with `kind: "anubis"` and `config: {"mode":"forward_auth"}`.
+It is seeded with `default_enabled: false`. Select it through the existing
+**Public traffic** profile cards, or PATCH
+`/api/collections/services/records/{id}` with an `edge_configs` list containing
+its profile ID (preserving any other selected profiles). There is no separate
+service boolean or special frontend control. The catalog reports availability
+from serving edges' `anubis` capability, and existing selection validation
+prevents unsupported or conflicting profiles. Anubis always fails closed;
+CrowdSec fallback options do not change its behavior.
+
+The selected profile applies immediately to the service address, active custom
+domains and its path routes. Private/worker services and S3 have no public
+service route to protect. An upgrade migration converts any previously enabled
+`anubis_enabled` settings to profile selections and removes that service field.
 
 Platform domain verification and ACME run first. For enabled routes,
 `/.within.website/` and descendants stream directly to Anubis, with the customer
@@ -188,4 +196,4 @@ The real-process test uses a mock Anubis to verify disabled/enabled services,
 service/custom hostnames, a cookie challenge round trip with nested query values,
 bodyless authentication and exact POST replay, 403 denial, unexpected auth
 status, timeout, connection refusal and domain-verification bypass. The snapshot
-and API test checks the false default, hostname coverage and activity attribution.
+and API test checks opt-in profile defaults, hostname coverage and activity attribution.
