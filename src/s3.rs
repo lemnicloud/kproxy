@@ -39,7 +39,8 @@ pub fn redact_uri(value: &str) -> String {
                 .to_lowercase();
             if matches!(
                 decoded.as_str(),
-                "x-amz-signature"
+                "token"
+                    | "x-amz-signature"
                     | "x-amz-credential"
                     | "x-amz-security-token"
                     | "signature"
@@ -835,6 +836,14 @@ mod tests {
         assert_eq!(
             redact_uri("/a?Signature=secret&AWSAccessKeyId=key"),
             "/a?Signature=REDACTED&AWSAccessKeyId=REDACTED"
+        );
+    }
+
+    #[test]
+    fn dashboard_tokens_are_redacted() {
+        assert_eq!(
+            redact_uri("https://monitor.example/d/dashboard?%74oken=bearer&theme=dark"),
+            "https://monitor.example/d/dashboard?%74oken=REDACTED&theme=dark"
         );
     }
 }
