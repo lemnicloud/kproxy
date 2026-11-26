@@ -428,9 +428,56 @@ pub async fn serve(
         ));
     }
     let mut control = Vec::new();
+    // Held until the request finishes: the bytes this request may buffer (K4).
+    let mut _control_budget = None;
     if matches!(op, OpDeleteMany | OpMultipartComplete) {
+        // These are never anonymous, so an unsigned one is refused before its body is read.
+        let headers = &session.req_header().headers;
+        let signed = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("AWS4-HMAC-SHA256 "))
+            || q.contains_key("X-Amz-Signature");
+        if !signed {
+            return Ok((
+                error(state, session, tls, 403, "AccessDenied").await?,
+                Some(bucket),
+            ));
+        }
+        let Some(length) = headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok())
+        else {
+            return Ok((
+                error(state, session, tls, 411, "MissingContentLength").await?,
+                Some(bucket),
+            ));
+        };
+        if length > CONTROL_MAX {
+            return Ok((
+                error(state, session, tls, 400, "MalformedXML").await?,
+                Some(bucket),
+            ));
+        }
+        // The body is buffered, then copied into the runner request: count it twice.
+        let permits = (length * 2).max(1) as u32;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            state.control_budget.clone().acquire_many_owned(permits),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => _control_budget = Some(permit),
+            _ => {
+                return Ok((
+                    error(state, session, tls, 503, "SlowDown").await?,
+                    Some(bucket),
+                ));
+            }
+        }
         while let Some(data) = read_body(session).await? {
-            if control.len() + data.len() > CONTROL_MAX {
+            if control.len() + data.len() > length {
                 return Ok((
                     error(state, session, tls, 400, "MalformedXML").await?,
                     Some(bucket),

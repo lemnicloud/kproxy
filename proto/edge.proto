@@ -6,9 +6,17 @@ service Edge {
   rpc Report(ReportRequest) returns (ReportResponse);
   rpc GetACMEChallenge(ACMEChallengeRequest) returns (ACMEChallengeResponse);
   rpc ListStorageBuckets(StorageListRequest) returns (StorageListResponse);
+  // Protocol 2: certificates the snapshot names by hash, which the edge doesn't hold yet.
+  rpc GetCertificates(CertificatesRequest) returns (CertificatesResponse);
 }
 message WatchRequest { string edge_id = 1; uint32 protocol_version = 2; repeated string traffic_capabilities = 3; }
-message ReportRequest { string edge_id = 1; string revision = 2; string error = 3; }
+message ReportRequest {
+  string edge_id = 1;
+  string revision = 2;
+  string error = 3;
+  // Names of certificates the edge couldn't load. The rest of the snapshot applied.
+  repeated string skipped_certificates = 4;
+}
 message ReportResponse {}
 message ACMEChallengeRequest { string edge_id = 1; string hostname = 2; string token = 3; }
 message ACMEChallengeResponse { string key_authorization = 1; }
@@ -45,11 +53,17 @@ message Route {
   TrafficPolicy traffic = 11;
   bool anubis_enabled = 12;
 }
+// In protocol 1 a snapshot carries each certificate's PEM. In protocol 2 it carries only
+// names and sha256, and the edge fetches what it lacks with GetCertificates.
 message Certificate {
   repeated string names = 1;
   string certificate_pem = 2;
   string private_key_pem = 3;
+  // Hex SHA-256 of certificate_pem, a NUL byte and private_key_pem.
+  string sha256 = 4;
 }
+message CertificatesRequest { string edge_id = 1; repeated string sha256 = 2; }
+message CertificatesResponse { repeated Certificate certificates = 1; }
 
 message StorageBucket {
  string namespace_id = 1;

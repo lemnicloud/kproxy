@@ -14,16 +14,30 @@ use std::{
     time::Instant,
 };
 
-pub struct Certificate {
-    pub names: Vec<String>,
+/// Bytes all S3 control bodies may hold at once: 64 MiB.
+pub const CONTROL_BUDGET: usize = 64 << 20;
+
+/// A parsed certificate and key, shared by every snapshot entry with the same hash.
+pub struct Material {
     pub chain: Vec<X509>,
     pub key: PKey<Private>,
     pub quic: Arc<CertifiedKey>,
+    sans: Vec<String>,
+}
+pub struct Certificate {
+    pub names: Vec<String>,
+    pub material: Arc<Material>,
 }
 pub struct Config {
     pub snapshot: Snapshot,
     pub certificates: Vec<Certificate>,
     pub trusted: Vec<IpNet>,
+    /// Route indexes by exact lowercase host, and by the suffix after `*.`, in snapshot order.
+    exact_routes: HashMap<String, Vec<usize>>,
+    wildcard_routes: HashMap<String, Vec<usize>>,
+    /// The first certificate for each exact name, and for each wildcard suffix.
+    exact_certificates: HashMap<String, usize>,
+    wildcard_certificates: HashMap<String, usize>,
 }
 pub struct Upstream {
     pub active: AtomicUsize,
@@ -48,6 +62,10 @@ pub struct State {
     pub quic_ready: std::sync::atomic::AtomicBool,
     pub bridge_token: String,
     pub quic_port: u16,
+    /// Certificates by the hash protocol 2 names them by, kept while a snapshot uses them.
+    pub materials: std::sync::Mutex<HashMap<String, Arc<Material>>>,
+    /// Bytes all S3 delete-many and multipart-complete requests may buffer at once (K4).
+    pub control_budget: Arc<tokio::sync::Semaphore>,
 }
 impl State {
     pub fn new(token: String, quic_port: u16) -> Self {
@@ -62,6 +80,8 @@ impl State {
             quic_ready: std::sync::atomic::AtomicBool::new(false),
             bridge_token: token,
             quic_port,
+            materials: Default::default(),
+            control_budget: Arc::new(tokio::sync::Semaphore::new(CONTROL_BUDGET)),
         }
     }
     pub fn traffic_capabilities(&self) -> Vec<String> {
@@ -71,8 +91,39 @@ impl State {
         }
         caps
     }
-    pub fn apply(&self, snapshot: Snapshot) -> Result<()> {
-        if snapshot.protocol_version != 1 || snapshot.revision.len() != 64 {
+    /// Hashes the snapshot names whose certificate this edge doesn't hold yet.
+    pub fn missing_certificates(&self, snapshot: &Snapshot) -> Vec<String> {
+        let materials = self.materials.lock().unwrap();
+        let mut missing: Vec<String> = snapshot
+            .certificates
+            .iter()
+            .filter(|c| c.certificate_pem.is_empty() && !materials.contains_key(&c.sha256))
+            .map(|c| c.sha256.clone())
+            .collect();
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+    /// Parses fetched certificates into the cache. One that fails to parse is left out, and
+    /// its names are reported as skipped when the snapshot applies.
+    pub fn store_certificates(&self, fetched: Vec<crate::proto::Certificate>) {
+        let mut materials = self.materials.lock().unwrap();
+        for c in fetched {
+            if c.sha256.len() != 64 || materials.contains_key(&c.sha256) {
+                continue;
+            }
+            match parse_material(&c.certificate_pem, &c.private_key_pem) {
+                Ok(m) => {
+                    materials.insert(c.sha256, Arc::new(m));
+                }
+                Err(err) => eprintln!("kproxy skipped a certificate for {:?}: {err}", c.names),
+            }
+        }
+    }
+    /// Applies a snapshot. A certificate that is missing or fails its checks is skipped,
+    /// not the snapshot; the names of skipped certificates are returned for the report.
+    pub fn apply(&self, snapshot: Snapshot) -> Result<Vec<String>> {
+        if !matches!(snapshot.protocol_version, 1 | 2) || snapshot.revision.len() != 64 {
             bail!("incompatible snapshot")
         }
         let trusted = snapshot
@@ -195,42 +246,41 @@ impl State {
             }
         }
         let mut certificates = Vec::new();
+        let mut skipped = Vec::new();
+        let mut used = std::collections::HashSet::new();
         for c in &snapshot.certificates {
             if c.names.is_empty() {
-                bail!("certificate has no names")
+                continue;
             }
-            let chain = X509::stack_from_pem(c.certificate_pem.as_bytes())?;
-            let leaf = chain.first().context("empty certificate chain")?;
-            let key = PKey::private_key_from_pem(c.private_key_pem.as_bytes())?;
-            if !leaf.public_key()?.public_eq(&key) {
-                bail!("certificate key mismatch")
-            }
-            let sans = leaf
-                .subject_alt_names()
-                .context("certificate lacks DNS names")?;
-            for name in &c.names {
-                validate_host(name)?;
-                if !sans
-                    .iter()
-                    .filter_map(|s| s.dnsname())
-                    .any(|san| host_matches(san, name) || san.eq_ignore_ascii_case(name))
-                {
-                    bail!("certificate does not cover assigned name")
-                }
-            }
-            let certs = rustls_pemfile::certs(&mut c.certificate_pem.as_bytes())
-                .collect::<std::io::Result<Vec<_>>>()?;
-            let private = rustls_pemfile::private_key(&mut c.private_key_pem.as_bytes())?
-                .context("missing private key")?;
-            let quic = Arc::new(CertifiedKey::new(certs, any_supported_type(&private)?));
-            quic.keys_match()?;
-            certificates.push(Certificate {
-                names: c.names.clone(),
-                chain,
-                key,
-                quic,
+            let material = if c.certificate_pem.is_empty() {
+                // Protocol 2: fetched by hash before this snapshot applied.
+                used.insert(c.sha256.clone());
+                self.materials.lock().unwrap().get(&c.sha256).cloned()
+            } else {
+                parse_material(&c.certificate_pem, &c.private_key_pem)
+                    .map(Arc::new)
+                    .ok()
+            };
+            let covered = material.as_ref().is_some_and(|m| {
+                c.names.iter().all(|name| {
+                    validate_host(name).is_ok()
+                        && m.sans
+                            .iter()
+                            .any(|san| host_matches(san, name) || san.eq_ignore_ascii_case(name))
+                })
             });
+            match material {
+                Some(material) if covered => certificates.push(Certificate {
+                    names: c.names.iter().map(|n| n.to_ascii_lowercase()).collect(),
+                    material,
+                }),
+                _ => skipped.extend(c.names.iter().cloned()),
+            }
         }
+        self.materials
+            .lock()
+            .unwrap()
+            .retain(|hash, _| used.contains(hash));
         // Keep per-upstream counters across snapshots and in-flight requests. Drop removed entries.
         let addresses: std::collections::HashSet<_> = snapshot
             .routes
@@ -247,12 +297,9 @@ impl State {
                 .iter()
                 .any(|bucket| &bucket.endpoint == address)
         });
-        self.config.store(Some(Arc::new(Config {
-            snapshot,
-            certificates,
-            trusted,
-        })));
-        Ok(())
+        self.config
+            .store(Some(Arc::new(Config::new(snapshot, certificates, trusted))));
+        Ok(skipped)
     }
     pub fn upstream(&self, address: &str) -> Arc<Upstream> {
         self.upstreams
@@ -263,33 +310,110 @@ impl State {
             .clone()
     }
 }
+/// The part of a host a one-label wildcard covers: `b.c` for `a.b.c`.
+fn wildcard_suffix(host: &str) -> Option<&str> {
+    let (label, rest) = host.split_once('.')?;
+    (!label.is_empty() && !rest.is_empty()).then_some(rest)
+}
 impl Config {
+    fn new(snapshot: Snapshot, certificates: Vec<Certificate>, trusted: Vec<IpNet>) -> Self {
+        let mut exact_routes: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut wildcard_routes: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, r) in snapshot.routes.iter().enumerate() {
+            for h in &r.hosts {
+                let h = h.to_ascii_lowercase();
+                let list = match h.strip_prefix("*.") {
+                    Some(suffix) => wildcard_routes.entry(suffix.to_string()).or_default(),
+                    None => exact_routes.entry(h).or_default(),
+                };
+                if list.last() != Some(&i) {
+                    list.push(i);
+                }
+            }
+        }
+        let mut exact_certificates = HashMap::new();
+        let mut wildcard_certificates = HashMap::new();
+        for (i, c) in certificates.iter().enumerate() {
+            for n in &c.names {
+                match n.strip_prefix("*.") {
+                    Some(suffix) => {
+                        wildcard_certificates.entry(suffix.to_string()).or_insert(i);
+                    }
+                    None => {
+                        exact_certificates.entry(n.clone()).or_insert(i);
+                    }
+                }
+            }
+        }
+        Self {
+            snapshot,
+            certificates,
+            trusted,
+            exact_routes,
+            wildcard_routes,
+            exact_certificates,
+            wildcard_certificates,
+        }
+    }
     pub fn route(&self, host: &str, path: &str) -> Option<&Route> {
-        self.snapshot.routes.iter().find(|r| {
-            r.hosts.iter().any(|h| host_matches(h, host))
-                && (r.path.is_empty()
-                    || if r.exact {
-                        path.eq_ignore_ascii_case(&r.path)
-                    } else {
-                        path.eq_ignore_ascii_case(&r.path)
-                            || path
-                                .get(..r.path.len())
-                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&r.path))
-                                && path
-                                    .get(r.path.len()..)
-                                    .is_some_and(|tail| tail.starts_with('/'))
-                    })
+        let host = host.to_ascii_lowercase();
+        let exact = self
+            .exact_routes
+            .get(&host)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let wildcard = wildcard_suffix(&host)
+            .and_then(|suffix| self.wildcard_routes.get(suffix))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // Both lists are in snapshot order; merge them so the first matching route wins, as before.
+        let (mut a, mut b) = (0, 0);
+        std::iter::from_fn(|| {
+            let next = match (exact.get(a), wildcard.get(b)) {
+                (Some(x), Some(y)) if x == y => {
+                    a += 1;
+                    b += 1;
+                    *x
+                }
+                (Some(x), Some(y)) if x < y => {
+                    a += 1;
+                    *x
+                }
+                (_, Some(y)) => {
+                    b += 1;
+                    *y
+                }
+                (Some(x), None) => {
+                    a += 1;
+                    *x
+                }
+                (None, None) => return None,
+            };
+            Some(&self.snapshot.routes[next])
+        })
+        .find(|r| {
+            r.path.is_empty()
+                || if r.exact {
+                    path.eq_ignore_ascii_case(&r.path)
+                } else {
+                    path.eq_ignore_ascii_case(&r.path)
+                        || path
+                            .get(..r.path.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&r.path))
+                            && path
+                                .get(r.path.len()..)
+                                .is_some_and(|tail| tail.starts_with('/'))
+                }
         })
     }
     pub fn certificate(&self, host: &str) -> Option<&Certificate> {
-        self.certificates
-            .iter()
-            .find(|c| c.names.iter().any(|n| n.eq_ignore_ascii_case(host)))
+        let host = host.to_ascii_lowercase();
+        self.exact_certificates
+            .get(&host)
             .or_else(|| {
-                self.certificates
-                    .iter()
-                    .find(|c| c.names.iter().any(|n| host_matches(n, host)))
+                wildcard_suffix(&host).and_then(|suffix| self.wildcard_certificates.get(suffix))
             })
+            .map(|&i| &self.certificates[i])
     }
     pub fn client_ip(&self, peer: IpAddr, headers: &http::HeaderMap) -> IpAddr {
         if !self.trusted.iter().any(|n| n.contains(&peer)) {
@@ -326,13 +450,42 @@ impl Config {
         peer
     }
 }
+/// Whether a name (possibly a one-label wildcard) covers a host, ignoring case.
 pub fn host_matches(pattern: &str, host: &str) -> bool {
+    let (pattern, host) = (pattern.to_ascii_lowercase(), host.to_ascii_lowercase());
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        host.strip_suffix(suffix)
-            .is_some_and(|p| p.ends_with('.') && p.len() > 1 && !p[..p.len() - 1].contains('.'))
+        wildcard_suffix(&host) == Some(suffix)
     } else {
-        pattern.eq_ignore_ascii_case(host)
+        pattern == host
     }
+}
+
+/// Parses and checks a PEM chain and key the way the TLS stacks will load them.
+fn parse_material(certificate_pem: &str, private_key_pem: &str) -> Result<Material> {
+    let chain = X509::stack_from_pem(certificate_pem.as_bytes())?;
+    let leaf = chain.first().context("empty certificate chain")?;
+    let key = PKey::private_key_from_pem(private_key_pem.as_bytes())?;
+    if !leaf.public_key()?.public_eq(&key) {
+        bail!("certificate key mismatch")
+    }
+    let sans = leaf
+        .subject_alt_names()
+        .context("certificate lacks DNS names")?
+        .iter()
+        .filter_map(|s| s.dnsname().map(str::to_ascii_lowercase))
+        .collect();
+    let certs = rustls_pemfile::certs(&mut certificate_pem.as_bytes())
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let private = rustls_pemfile::private_key(&mut private_key_pem.as_bytes())?
+        .context("missing private key")?;
+    let quic = Arc::new(CertifiedKey::new(certs, any_supported_type(&private)?));
+    quic.keys_match()?;
+    Ok(Material {
+        chain,
+        key,
+        quic,
+        sans,
+    })
 }
 pub fn validate_host(host: &str) -> Result<()> {
     let h = host.strip_prefix("*.").unwrap_or(host);
@@ -370,7 +523,13 @@ impl std::fmt::Debug for TlsResolver {
 impl rustls::server::ResolvesServerCert for TlsResolver {
     fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let config = self.0.config.load_full()?;
-        Some(config.certificate(hello.server_name()?)?.quic.clone())
+        Some(
+            config
+                .certificate(hello.server_name()?)?
+                .material
+                .quic
+                .clone(),
+        )
     }
 }
 #[async_trait::async_trait]
@@ -398,6 +557,7 @@ impl pingora::listeners::TlsAccept for TlsResolver {
         let Some(cert) = config.certificate(host) else {
             return;
         };
+        let cert = &cert.material;
         if pingora::tls::ext::ssl_use_certificate(ssl, &cert.chain[0]).is_err() {
             return;
         }
@@ -489,6 +649,7 @@ mod tests {
         assert_eq!(c.route("app.example.com", "/apiculture").unwrap().path, "");
         assert!(c.route("unknown.example.com", "/").is_none());
         assert!(host_matches("*.example.com", "a.example.com"));
+        assert!(host_matches("*.EXAMPLE.COM", "a.example.com"));
         assert!(!host_matches("*.example.com", "a.b.example.com"));
     }
     #[test]
@@ -524,6 +685,138 @@ mod tests {
             c.client_ip("10.0.0.1".parse().unwrap(), &h).to_string(),
             "203.0.113.7"
         );
+    }
+    /// A self-signed certificate for `names` on the given curve, as PEM chain and key.
+    fn certificate(names: &[&str], curve: openssl::nid::Nid) -> (String, String) {
+        use openssl::{
+            asn1::Asn1Time, bn::BigNum, ec::EcGroup, ec::EcKey, hash::MessageDigest,
+            x509::X509NameBuilder, x509::extension::SubjectAlternativeName,
+        };
+        let key =
+            PKey::from_ec_key(EcKey::generate(&EcGroup::from_curve_name(curve).unwrap()).unwrap())
+                .unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", names[0]).unwrap();
+        let name = name.build();
+        let mut b = X509::builder().unwrap();
+        b.set_version(2).unwrap();
+        b.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+            .unwrap();
+        b.set_subject_name(&name).unwrap();
+        b.set_issuer_name(&name).unwrap();
+        b.set_pubkey(&key).unwrap();
+        b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        b.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        let mut san = SubjectAlternativeName::new();
+        for n in names {
+            san.dns(n);
+        }
+        let ext = san.build(&b.x509v3_context(None, None)).unwrap();
+        b.append_extension(ext).unwrap();
+        b.sign(&key, MessageDigest::sha256()).unwrap();
+        let pem = String::from_utf8(b.build().to_pem().unwrap()).unwrap();
+        let key = String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        (pem, key)
+    }
+    fn entry(names: &[&str], pem: &str, key: &str) -> crate::proto::Certificate {
+        crate::proto::Certificate {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            certificate_pem: pem.into(),
+            private_key_pem: key.into(),
+            ..Default::default()
+        }
+    }
+    // K1: an uppercase wildcard works, and a certificate kproxy can't load is skipped
+    // without holding back the rest of the snapshot.
+    #[test]
+    fn bad_certificate_is_skipped_not_the_snapshot() {
+        let state = state();
+        let (wild, wild_key) = certificate(&["*.EXAMPLE.COM"], openssl::nid::Nid::X9_62_PRIME256V1);
+        let (p521, p521_key) = certificate(&["bad.example.org"], openssl::nid::Nid::SECP521R1);
+        let mut snap = snapshot();
+        snap.certificates = vec![
+            entry(&["*.example.com"], &wild, &wild_key),
+            entry(&["bad.example.org"], &p521, &p521_key),
+        ];
+        let skipped = state.apply(snap).unwrap();
+        assert_eq!(skipped, vec!["bad.example.org".to_string()]);
+        let c = state.config.load_full().unwrap();
+        assert!(c.route("app.example.com", "/").is_some());
+        assert!(c.certificate("App.Example.com").is_some());
+        assert!(c.certificate("a.b.example.com").is_none());
+        assert!(c.certificate("bad.example.org").is_none());
+    }
+    // Protocol 2: a certificate named by hash is used once fetched, and dropped from the
+    // cache when no snapshot names it.
+    #[test]
+    fn certificates_by_hash_are_fetched_once() {
+        let state = state();
+        let (pem, key) = certificate(&["app.example.com"], openssl::nid::Nid::X9_62_PRIME256V1);
+        let hash = "c".repeat(64);
+        let mut snap = snapshot();
+        snap.protocol_version = 2;
+        snap.certificates = vec![crate::proto::Certificate {
+            names: vec!["app.example.com".into()],
+            sha256: hash.clone(),
+            ..Default::default()
+        }];
+        assert_eq!(state.missing_certificates(&snap), vec![hash.clone()]);
+        assert_eq!(
+            state.apply(snap.clone()).unwrap(),
+            vec!["app.example.com".to_string()]
+        );
+        state.store_certificates(vec![crate::proto::Certificate {
+            sha256: hash.clone(),
+            ..entry(&["app.example.com"], &pem, &key)
+        }]);
+        assert!(state.missing_certificates(&snap).is_empty());
+        assert!(state.apply(snap).unwrap().is_empty());
+        assert!(
+            state
+                .config
+                .load_full()
+                .unwrap()
+                .certificate("app.example.com")
+                .is_some()
+        );
+        state.apply(snapshot()).unwrap();
+        assert!(state.materials.lock().unwrap().is_empty());
+    }
+    // The indexes keep the old first-match order across exact and wildcard hosts.
+    #[test]
+    fn route_index_keeps_snapshot_order() {
+        let state = state();
+        let mut snap = snapshot();
+        snap.routes = vec![
+            Route {
+                hosts: vec!["*.example.com".into()],
+                path: "/w".into(),
+                ..Default::default()
+            },
+            Route {
+                hosts: vec!["App.Example.com".into()],
+                ..Default::default()
+            },
+            Route {
+                hosts: vec!["*.example.com".into()],
+                ..Default::default()
+            },
+        ];
+        state.apply(snap).unwrap();
+        let c = state.config.load_full().unwrap();
+        assert_eq!(c.route("app.example.com", "/w/x").unwrap().path, "/w");
+        assert_eq!(
+            c.route("APP.example.com", "/").unwrap().hosts[0],
+            "App.Example.com"
+        );
+        assert_eq!(
+            c.route("other.example.com", "/").unwrap().hosts[0],
+            "*.example.com"
+        );
+        assert!(c.route("a.b.example.com", "/").is_none());
+        assert!(c.route("example.com", "/").is_none());
     }
     #[test]
     fn pages_are_real_html() {

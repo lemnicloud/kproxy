@@ -83,12 +83,34 @@ fn combined_cookie(
     Ok(Some(value))
 }
 
+// Access log limits, so one request can't write a line the collector refuses (K2).
+const LOG_HEADER_VALUE_MAX: usize = 2048;
+const LOG_HEADERS_MAX: usize = 64;
+const LOG_URI_MAX: usize = 8192;
+const LOG_RECORD_MAX: usize = 256 * 1024;
+
+/// Cuts a logged value at `max` bytes, on a character boundary, and marks the cut.
+fn clip(value: String, max: usize) -> String {
+    if value.len() <= max {
+        return value;
+    }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…[truncated]", &value[..end])
+}
+
 fn headers(headers: &http::HeaderMap) -> Value {
     let mut map = serde_json::Map::new();
     for name in headers.keys() {
         if name.as_str().starts_with("x-kproxy-") || name.as_str().starts_with("x-crowdsec-") {
             continue;
         };
+        if map.len() == LOG_HEADERS_MAX {
+            map.insert("_truncated".into(), json!(true));
+            break;
+        }
         let sensitive = matches!(
             name.as_str(),
             "authorization"
@@ -100,15 +122,17 @@ fn headers(headers: &http::HeaderMap) -> Value {
         let vals: Vec<_> = headers
             .get_all(name)
             .iter()
+            .take(LOG_HEADERS_MAX)
             .map(|v| {
                 if sensitive {
                     "REDACTED".into()
                 } else {
-                    if name.as_str() == "referer" {
+                    let value = if name.as_str() == "referer" {
                         crate::s3::redact_uri(&String::from_utf8_lossy(v.as_bytes()))
                     } else {
                         String::from_utf8_lossy(v.as_bytes()).into_owned()
-                    }
+                    };
+                    clip(value, LOG_HEADER_VALUE_MAX)
                 }
             })
             .collect();
@@ -116,6 +140,81 @@ fn headers(headers: &http::HeaderMap) -> Value {
     }
     Value::Object(map)
 }
+
+/// Serializes an access log record, dropping its headers if it is still too long.
+fn log_line(mut record: Value) -> String {
+    let line = record.to_string();
+    if line.len() <= LOG_RECORD_MAX {
+        return line;
+    }
+    if let Some(request) = record.get_mut("request").and_then(Value::as_object_mut) {
+        request.remove("headers");
+    }
+    if let Some(record) = record.as_object_mut() {
+        record.remove("resp_headers");
+        record.insert("truncated".into(), json!(true));
+    }
+    record.to_string()
+}
+/// Headers that name the client's address or the proxies in between. From a peer outside
+/// `trusted_proxy_cidrs` they are whatever the client sent, so they are removed (K9).
+const CLIENT_ADDRESS_HEADERS: &[&str] = &[
+    "forwarded",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "cf-ipcountry",
+    "cf-visitor",
+    "cf-ray",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+    "x-original-forwarded-for",
+    "x-forwarded-prefix",
+    "x-forwarded-port",
+    "x-forwarded-server",
+];
+/// The ones Cloudflare sets, kept when the request came through a trusted peer, so apps
+/// behind Cloudflare keep working.
+const CLOUDFLARE_HEADERS: &[&str] = &[
+    "true-client-ip",
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "cf-ipcountry",
+    "cf-visitor",
+    "cf-ray",
+];
+
+/// Removes client-supplied address headers, keeps Cloudflare's from a trusted peer with
+/// `CF-Connecting-IP` set to the address kproxy worked out, and sets `Forwarded` to match
+/// the `X-Forwarded-*` headers.
+pub(crate) fn client_address_headers(
+    req: &mut RequestHeader,
+    trusted_peer: bool,
+    client: std::net::IpAddr,
+    proto: &str,
+    host: Option<&str>,
+) -> Result<()> {
+    for name in CLIENT_ADDRESS_HEADERS {
+        if !(trusted_peer && CLOUDFLARE_HEADERS.contains(name)) {
+            req.remove_header(*name);
+        }
+    }
+    if trusted_peer && req.headers.contains_key("cf-connecting-ip") {
+        req.insert_header("CF-Connecting-IP", client.to_string())?;
+    }
+    let node = match client {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("\"[{ip}]\""),
+    };
+    let mut forwarded = format!("for={node};proto={proto}");
+    if let Some(host) = host.filter(|h| !h.contains(['"', '\\']) && h.is_ascii()) {
+        forwarded.push_str(&format!(";host=\"{host}\""));
+    }
+    req.insert_header("Forwarded", forwarded)?;
+    Ok(())
+}
+
 fn is_tls(s: &Session) -> bool {
     s.digest().and_then(|d| d.ssl_digest.as_ref()).is_some()
 }
@@ -270,7 +369,7 @@ impl ProxyHttp for Proxy {
             .path_and_query()
             .map(|v| v.as_str())
             .unwrap_or("/");
-        ctx.request = json!({"remote_ip":ctx.remote.ip().to_string(),"remote_port":ctx.remote.port().to_string(),"client_ip":ctx.client_ip.to_string(),"proto":ctx.proto,"method":s.req_header().method.as_str(),"host":authority,"uri":crate::s3::redact_uri(target),"headers":headers(&s.req_header().headers)});
+        ctx.request = json!({"remote_ip":ctx.remote.ip().to_string(),"remote_port":ctx.remote.port().to_string(),"client_ip":ctx.client_ip.to_string(),"proto":ctx.proto,"method":s.req_header().method.as_str(),"host":authority,"uri":clip(crate::s3::redact_uri(target),LOG_URI_MAX),"headers":headers(&s.req_header().headers)});
         if ctx.tls {
             let metadata = if self.bridge_only {
                 s.req_header()
@@ -645,6 +744,17 @@ impl ProxyHttp for Proxy {
                 req.insert_header("Host", host)?;
             }
         }
+        let trusted_peer = ctx
+            .config
+            .as_ref()
+            .is_some_and(|c| c.trusted.iter().any(|n| n.contains(&ctx.remote.ip())));
+        client_address_headers(
+            req,
+            trusted_peer,
+            ctx.client_ip,
+            if ctx.tls { "https" } else { "http" },
+            ctx.request["host"].as_str(),
+        )?;
         req.insert_header("X-Real-IP", ctx.client_ip.to_string())?;
         req.insert_header("X-Forwarded-For", ctx.client_ip.to_string())?;
         req.insert_header("X-Forwarded-Proto", if ctx.tls { "https" } else { "http" })?;
@@ -811,7 +921,7 @@ impl ProxyHttp for Proxy {
             }
             record["logs_account_id"] = json!(bucket.logs_account_id);
         }
-        println!("{record}");
+        println!("{}", log_line(record));
     }
 }
 
@@ -937,7 +1047,7 @@ impl Proxy {
 
 #[cfg(test)]
 mod tests {
-    use super::coalesce_cookies;
+    use super::*;
     use http::{
         HeaderMap, HeaderValue,
         header::{COOKIE, SET_COOKIE},
@@ -990,5 +1100,66 @@ mod tests {
         headers.append(COOKIE, HeaderValue::from_static("encoded=%3B%20"));
         coalesce_cookies(&mut headers).unwrap();
         assert_eq!(headers[COOKIE].as_bytes(), b"opaque=\x80; encoded=%3B%20");
+    }
+
+    // K2: a huge header can't produce a log line the collector refuses.
+    #[test]
+    fn access_log_lines_stay_bounded() {
+        let mut h = http::HeaderMap::new();
+        h.insert(
+            "x-big",
+            HeaderValue::from_str(&"\"".repeat(700_000)).unwrap(),
+        );
+        for i in 0..100 {
+            h.insert(
+                http::HeaderName::from_bytes(format!("x-h{i}").as_bytes()).unwrap(),
+                HeaderValue::from_static("v"),
+            );
+        }
+        let logged = headers(&h);
+        let map = logged.as_object().unwrap();
+        assert!(map.len() <= LOG_HEADERS_MAX + 1);
+        assert!(logged.to_string().len() < 64 * 1024 * 4);
+        let line =
+            log_line(json!({"request":{"headers":{"x":"y".repeat(400_000)}},"resp_headers":{}}));
+        assert!(line.len() <= LOG_RECORD_MAX && line.contains("\"truncated\":true"));
+        assert_eq!(
+            clip("é".repeat(10), 5),
+            format!("{}…[truncated]", "é".repeat(2))
+        );
+    }
+    // K9: client-supplied address headers are removed; Cloudflare's survive from a trusted peer.
+    #[test]
+    fn client_address_headers_follow_trust() {
+        let mut spoofed = RequestHeader::build("GET", b"/", None).unwrap();
+        for name in CLIENT_ADDRESS_HEADERS {
+            spoofed.insert_header(*name, "6.6.6.6").unwrap();
+        }
+        let client: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let mut untrusted = spoofed.clone();
+        client_address_headers(
+            &mut untrusted,
+            false,
+            client,
+            "https",
+            Some("app.example.com"),
+        )
+        .unwrap();
+        for name in CLIENT_ADDRESS_HEADERS.iter().filter(|n| **n != "forwarded") {
+            assert!(!untrusted.headers.contains_key(*name), "{name} kept");
+        }
+        assert_eq!(
+            untrusted.headers["forwarded"],
+            "for=203.0.113.7;proto=https;host=\"app.example.com\""
+        );
+        let mut trusted = spoofed.clone();
+        client_address_headers(&mut trusted, true, client, "https", None).unwrap();
+        assert_eq!(trusted.headers["cf-connecting-ip"], "203.0.113.7");
+        assert_eq!(trusted.headers["cf-ray"], "6.6.6.6");
+        assert!(!trusted.headers.contains_key("x-client-ip"));
+        let mut v6 = RequestHeader::build("GET", b"/", None).unwrap();
+        client_address_headers(&mut v6, false, "2001:db8::1".parse().unwrap(), "http", None)
+            .unwrap();
+        assert_eq!(v6.headers["forwarded"], "for=\"[2001:db8::1]\";proto=http");
     }
 }

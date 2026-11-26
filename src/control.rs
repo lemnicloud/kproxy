@@ -1,6 +1,9 @@
 use crate::{
     Options,
-    proto::{AcmeChallengeRequest, ReportRequest, WatchRequest, edge_client::EdgeClient},
+    proto::{
+        AcmeChallengeRequest, CertificatesRequest, ReportRequest, WatchRequest,
+        edge_client::EdgeClient,
+    },
     state::State,
 };
 use anyhow::{Context, Result, bail};
@@ -96,7 +99,8 @@ async fn watch(state: Arc<State>, options: &Options) -> Result<()> {
     });
     let mut req = Request::new(WatchRequest {
         edge_id: options.edge_id.clone(),
-        protocol_version: 1,
+        // Protocol 2: certificates arrive as hashes and are fetched once, below.
+        protocol_version: 2,
         traffic_capabilities: state.traffic_capabilities(),
     });
     req.metadata_mut().insert("authorization", token.clone());
@@ -107,10 +111,30 @@ async fn watch(state: Arc<State>, options: &Options) -> Result<()> {
             .context("control stream stalled")??
             .context("control stream closed")?;
         let revision = snapshot.revision.clone();
+        // Fetch only the certificates this edge doesn't hold. One that can't be fetched is
+        // skipped by apply, and fetched again with the next snapshot.
+        for chunk in state.missing_certificates(&snapshot).chunks(64) {
+            let mut request = Request::new(CertificatesRequest {
+                edge_id: options.edge_id.clone(),
+                sha256: chunk.to_vec(),
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", token.clone());
+            request.set_timeout(Duration::from_secs(10));
+            match client.get_certificates(request).await {
+                Ok(response) => state.store_certificates(response.into_inner().certificates),
+                Err(err) => eprintln!("kproxy could not fetch certificates: {err}"),
+            }
+        }
         let result = state.apply(snapshot);
         let rejected = result.is_err();
         if rejected {
             eprintln!("kproxy rejected configuration");
+        }
+        let skipped = result.unwrap_or_default();
+        if !skipped.is_empty() {
+            eprintln!("kproxy skipped certificates for {}", skipped.join(", "));
         }
         let mut report = Request::new(ReportRequest {
             edge_id: options.edge_id.clone(),
@@ -120,6 +144,7 @@ async fn watch(state: Arc<State>, options: &Options) -> Result<()> {
             } else {
                 String::new()
             },
+            skipped_certificates: skipped,
         });
         report.metadata_mut().insert("authorization", token.clone());
         let _ = tokio::time::timeout(Duration::from_secs(10), client.report(report)).await;
