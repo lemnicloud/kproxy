@@ -2,6 +2,8 @@ syntax = "proto3";
 package angelcloud.edge.v1;
 option go_package = "angelcloud/backend/api/edge/v1;edgev1";
 service Edge {
+  rpc Wake(WakeRequest) returns (WakeResponse);
+  rpc ReportIdle(IdleRequest) returns (IdleResponse);
   rpc Watch(WatchRequest) returns (stream Snapshot);
   rpc Report(ReportRequest) returns (ReportResponse);
   rpc GetACMEChallenge(ACMEChallengeRequest) returns (ACMEChallengeResponse);
@@ -9,6 +11,10 @@ service Edge {
   // Protocol 2: certificates the snapshot names by hash, which the edge doesn't hold yet.
   rpc GetCertificates(CertificatesRequest) returns (CertificatesResponse);
 }
+message WakeRequest { string edge_id = 1; string service_id = 2; }
+message WakeResponse { string status = 1; string reason = 2; uint32 retry_after_ms = 3; }
+message IdleRequest { string edge_id = 1; string service_id = 2; string allocation = 3; }
+message IdleResponse { string status = 1; string reason = 2; }
 message WatchRequest { string edge_id = 1; uint32 protocol_version = 2; repeated string traffic_capabilities = 3; }
 message ReportRequest {
   string edge_id = 1;
@@ -30,6 +36,8 @@ message Snapshot {
   repeated StorageBucket storage_buckets = 8;
   string storage_domain = 9;
   int64 storage_expires_unix_ms = 10;
+  uint32 ondemand_idle_timeout_sec = 11;
+  uint32 ondemand_wake_timeout_sec = 12;
   reserved 7;
   reserved "challenge_upstream";
 }
@@ -52,6 +60,8 @@ message Route {
   uint32 response_status = 10;
   TrafficPolicy traffic = 11;
   bool anubis_enabled = 12;
+  bool wakeable = 13;
+  string allocation = 14; // Ready cell IDs for rejecting stale idle reports.
 }
 // In protocol 1 a snapshot carries each certificate's PEM. In protocol 2 it carries only
 // names and sha256, and the edge fetches what it lacks with GetCertificates.

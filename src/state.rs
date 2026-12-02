@@ -52,6 +52,7 @@ impl Default for Upstream {
     }
 }
 pub struct State {
+    pub services: crate::ondemand::Services,
     pub anubis: Option<Arc<crate::anubis::Anubis>>,
     pub crowdsec: Arc<crate::crowdsec::CrowdSec>,
     pub storage_clients: std::sync::Mutex<HashMap<String, tonic::transport::Channel>>,
@@ -70,6 +71,7 @@ pub struct State {
 impl State {
     pub fn new(token: String, quic_port: u16) -> Self {
         Self {
+            services: Default::default(),
             anubis: None,
             crowdsec: Arc::new(crate::crowdsec::CrowdSec::disabled()),
             storage_clients: Default::default(),
@@ -86,6 +88,7 @@ impl State {
     }
     pub fn traffic_capabilities(&self) -> Vec<String> {
         let mut caps = self.crowdsec.capabilities();
+        caps.push("ondemand_wake".into());
         if self.anubis.is_some() {
             caps.push("anubis".into());
         }
@@ -297,8 +300,9 @@ impl State {
                 .iter()
                 .any(|bucket| &bucket.endpoint == address)
         });
-        self.config
-            .store(Some(Arc::new(Config::new(snapshot, certificates, trusted))));
+        let config = Arc::new(Config::new(snapshot, certificates, trusted));
+        self.config.store(Some(config.clone()));
+        self.services.apply(&config.snapshot);
         Ok(skipped)
     }
     pub fn upstream(&self, address: &str) -> Arc<Upstream> {

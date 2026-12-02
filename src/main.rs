@@ -3,6 +3,7 @@ mod anubis;
 mod compression;
 mod control;
 mod crowdsec;
+mod ondemand;
 mod proxy;
 mod quic;
 mod s3;
@@ -113,6 +114,7 @@ struct Background {
 impl pingora::services::background::BackgroundService for Background {
     async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
         let (tx, rx) = tokio::sync::watch::channel(false);
+        let idle = tokio::spawn(ondemand::monitor(self.state.clone(), rx.clone()));
         let control = tokio::spawn(control::run(
             self.state.clone(),
             self.options.clone(),
@@ -127,7 +129,7 @@ impl pingora::services::background::BackgroundService for Background {
         let admin = tokio::spawn(admin(self.state.clone(), self.options.admin, rx));
         let _ = shutdown.changed().await;
         let _ = tx.send(true);
-        let _ = tokio::join!(control, quic, admin, crowdsec);
+        let _ = tokio::join!(control, quic, admin, crowdsec, idle);
     }
 }
 async fn admin(

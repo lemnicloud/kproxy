@@ -42,6 +42,8 @@ pub struct Context {
     security: &'static str,
     body_buffered: bool,
     anubis_proxy: bool,
+    activity: Option<crate::ondemand::Request>,
+    retry_after: Option<u64>,
 }
 impl Drop for Context {
     fn drop(&mut self) {
@@ -257,6 +259,9 @@ async fn reply(
     {
         response.insert_header("Cache-Control", "no-store")?;
     }
+    if let Some(seconds) = ctx.retry_after {
+        response.insert_header("Retry-After", seconds.to_string())?;
+    }
     if status == 405 {
         response.insert_header("Allow", "GET")?;
     }
@@ -302,6 +307,8 @@ impl ProxyHttp for Proxy {
             security: "off",
             body_buffered: false,
             anubis_proxy: false,
+            activity: None,
+            retry_after: None,
         }
     }
     fn init_downstream_modules(&self, modules: &mut HttpModules) {
@@ -680,7 +687,28 @@ impl ProxyHttp for Proxy {
             let location = format!("{path}/{query}");
             return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
         }
-        if route.upstreams.is_empty() {
+        let mut upstreams = route.upstreams;
+        if let Some(id) = route.identity.as_ref() {
+            ctx.activity = self.state.services.begin(&id.service_id);
+            if route.wakeable {
+                upstreams = Vec::new();
+                if let Some(activity) = &ctx.activity {
+                    match crate::ondemand::upstreams(
+                        &self.state,
+                        activity,
+                        ctx.route.as_ref().unwrap(),
+                        &host,
+                        &path,
+                    )
+                    .await
+                    {
+                        Ok(ready) => upstreams = ready,
+                        Err(retry) => ctx.retry_after = Some(retry.max(1)),
+                    }
+                }
+            }
+        }
+        if upstreams.is_empty() {
             return reply(
                 &self.state,
                 s,
@@ -692,6 +720,7 @@ impl ProxyHttp for Proxy {
             )
             .await;
         }
+        ctx.route.as_mut().unwrap().upstreams = upstreams;
         if let Some(compression) = s.downstream_modules_ctx.get_mut::<ResponseCompression>() {
             compression.adjust_algorithm_level(Algorithm::Gzip, 4);
             compression.adjust_algorithm_level(Algorithm::Brotli, 4);

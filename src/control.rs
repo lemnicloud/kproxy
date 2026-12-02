@@ -192,6 +192,46 @@ pub async fn list_buckets(
         .await?
         .into_inner())
 }
+
+impl ChallengeClient {
+    fn request<T>(&self, body: T) -> Request<T> {
+        let mut req = Request::new(body);
+        req.metadata_mut()
+            .insert("authorization", self.token.clone());
+        req.set_timeout(Duration::from_secs(5));
+        req
+    }
+}
+
+pub async fn wake(state: &State, id: &str) -> Result<crate::proto::WakeResponse> {
+    let mut c = state
+        .challenge_client
+        .read()
+        .unwrap()
+        .clone()
+        .context("backend unavailable")?;
+    let req = c.request(crate::proto::WakeRequest {
+        edge_id: c.edge_id.clone(),
+        service_id: id.to_owned(),
+    });
+    Ok(c.client.wake(req).await?.into_inner())
+}
+
+pub async fn report_idle(state: &State, id: &str, allocation: &str) -> Result<bool> {
+    let mut c = state
+        .challenge_client
+        .read()
+        .unwrap()
+        .clone()
+        .context("backend unavailable")?;
+    let req = c.request(crate::proto::IdleRequest {
+        edge_id: c.edge_id.clone(),
+        service_id: id.to_owned(),
+        allocation: allocation.to_owned(),
+    });
+    Ok(c.client.report_idle(req).await?.into_inner().status == "accepted")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
