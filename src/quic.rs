@@ -37,7 +37,7 @@ async fn serve(
     options: Options,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()

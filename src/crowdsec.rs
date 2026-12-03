@@ -214,6 +214,7 @@ impl CrowdSec {
                 "invalid CrowdSec endpoint"
             );
         }
+        crate::tls::install_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(1))

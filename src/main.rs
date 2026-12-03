@@ -8,6 +8,7 @@ mod proxy;
 mod quic;
 mod s3;
 mod state;
+mod tls;
 pub mod storage_proto {
     tonic::include_proto!("angelcloud.storage.v1");
 }
@@ -54,6 +55,7 @@ fn socket_options(address: SocketAddr) -> pingora::listeners::TcpSocketOptions {
 
 fn main() -> anyhow::Result<()> {
     let options = Options::parse();
+    tls::install_provider();
     anyhow::ensure!(
         options.bridge.ip().is_loopback() && options.admin.ip().is_loopback(),
         "bridge and admin must listen on loopback"
@@ -85,6 +87,17 @@ fn main() -> anyhow::Result<()> {
     public.add_tcp_with_settings(&options.http.to_string(), socket_options(options.http));
     let mut tls = TlsSettings::with_callbacks(Box::new(TlsResolver(state.clone())))?;
     tls.enable_h2();
+    tls.set_groups_list(tls::GROUPS).map_err(|e| {
+        anyhow::anyhow!(
+            "{} does not support post-quantum TLS groups ({e}); OpenSSL 3.5+ is required",
+            openssl::version::version()
+        )
+    })?;
+    eprintln!(
+        "kproxy TLS: {}, key exchange {}",
+        openssl::version::version(),
+        tls::GROUPS
+    );
     public.add_tls_with_settings(
         &options.https.to_string(),
         Some(socket_options(options.https)),

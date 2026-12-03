@@ -4,21 +4,39 @@ use bytes::Buf;
 use std::sync::Arc;
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().collect();
+    let mut args: Vec<_> = std::env::args().collect();
+    // --kx <group> offers only that key exchange group, so success proves it was negotiated.
+    let kx = match args.iter().position(|arg| arg == "--kx") {
+        Some(i) => {
+            anyhow::ensure!(i + 1 < args.len(), "--kx needs a group");
+            let name = args.remove(i + 1);
+            args.remove(i);
+            Some(name)
+        }
+        None => None,
+    };
     anyhow::ensure!(
         args.len() >= 5,
-        "usage: h3-get <ip:port> <hostname> <path> <ca.pem> [cookie-value ...] [--body value]"
+        "usage: h3-get <ip:port> <hostname> <path> <ca.pem> [cookie-value ...] [--body value] [--kx X25519MLKEM768|X25519]"
     );
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if let Some(kx) = kx {
+        let group = match kx.as_str() {
+            "X25519MLKEM768" => rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            "X25519" => rustls::crypto::aws_lc_rs::kx_group::X25519,
+            "secp256r1" => rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+            _ => anyhow::bail!("unsupported --kx group {kx}"),
+        };
+        provider.kx_groups = vec![group];
+    }
     let mut roots = rustls::RootCertStore::empty();
     for c in rustls_pemfile::certs(&mut std::fs::read(&args[4])?.as_slice()) {
         roots.add(c?)?;
     }
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     let config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,

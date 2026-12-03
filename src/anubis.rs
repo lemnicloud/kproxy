@@ -12,6 +12,7 @@ pub struct Anubis {
 }
 impl Anubis {
     pub fn new(address: SocketAddr) -> Result<Self> {
+        crate::tls::install_provider();
         Ok(Self {
             address,
             client: reqwest::Client::builder()

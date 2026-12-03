@@ -11,9 +11,9 @@ Design and migration details live in [`../docs/kproxy.md`](../docs/kproxy.md).
 
 On a separate build machine, install a current Rust toolchain, a C compiler, CMake, pkgconf, protobuf (`protoc`),
 and OpenSSL development files. On FreeBSD, the base OpenSSL headers and libraries
-are sufficient. Build against them with `OPENSSL_NO_VENDOR=1 OPENSSL_LIB_DIR=/usr/lib OPENSSL_INCLUDE_DIR=/usr/include make build`. On other systems run `make build`. Run `make test` afterwards.
+are sufficient. OpenSSL 3.5 or newer is required: kproxy sets post-quantum key exchange groups at startup and refuses to start without them (FreeBSD 15.1 base has 3.5). Build against them with `OPENSSL_NO_VENDOR=1 OPENSSL_LIB_DIR=/usr/lib OPENSSL_INCLUDE_DIR=/usr/include make build`. On other systems run `make build`. Run `make test` afterwards.
 
-Deploy only the built binary to production. FreeBSD uses its existing base OpenSSL libraries; no Rust/Cargo, CMake, or other build packages are required on the production host. Cross-compiling from macOS requires a matching FreeBSD sysroot and LLVM/lld, including LLVM ar/ranlib for CMake dependencies.
+Deploy only the built binary to production. FreeBSD uses its existing base OpenSSL libraries for TCP TLS. HTTP/3 and outbound TLS use AWS-LC, compiled from C and linked statically; no Rust/Cargo, CMake, or other build packages are required on the production host. Cross-compiling from macOS requires a matching FreeBSD sysroot and LLVM/lld, including LLVM ar/ranlib for CMake dependencies.
 
 `Cargo.lock` pins dependencies. `proto/edge.proto` mirrors the backend protocol;
 `make proto-check` checks for drift. Run `make proto` in the backend to regenerate
@@ -143,7 +143,7 @@ go test ./internal/platform -run '^TestKproxy' -count=1
 ```
 
 This exercises a real gRPC connection and proxy process, upstream routing, HTTP,
-TLS, HTTP/3 with certificate verification, split Cookie forwarding, separate
+TLS, post-quantum key exchange and its classical fallback on HTTP/2 and HTTP/3, HTTP/3 with certificate verification, split Cookie forwarding, separate
 Set-Cookie responses, streaming, headers, log redaction and
 backend-outage behavior. The test uses a private test CA, never public ACME.
 

@@ -24,17 +24,19 @@ http-body-util = "0.1"
 ipnet = "2"
 pingora = { version = "=0.9.1", features = ["proxy", "openssl"] }
 prost = "0.14"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.6"
 openssl = "0.10"
+openssl-sys = "0.9"
+foreign-types = "0.3"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
-tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots"] }
+tonic = { version = "0.14", features = ["tls-aws-lc", "tls-native-roots"] }
 tonic-prost = "0.14"
 
 [build-dependencies]

@@ -6,7 +6,7 @@ use pingora::tls::{
     pkey::{PKey, Private},
     x509::X509,
 };
-use rustls::{crypto::ring::sign::any_supported_type, sign::CertifiedKey};
+use rustls::{crypto::aws_lc_rs::sign::any_supported_type, sign::CertifiedKey};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -547,7 +547,7 @@ impl pingora::listeners::TlsAccept for TlsResolver {
             .map(|c| u16::from_be_bytes(c.protocol_id()))
             .unwrap_or(0);
         Some(Arc::new(TlsMetadata(
-            serde_json::json!({"resumed":ssl.session_reused(),"version":match ssl.version_str(){"TLSv1.3"=>772,"TLSv1.2"=>771,_=>0},"cipher_suite":cipher,"proto":ssl.selected_alpn_protocol().map(|p|String::from_utf8_lossy(p).into_owned()).unwrap_or_default(),"server_name":ssl.servername(pingora::tls::ssl::NameType::HOST_NAME).unwrap_or("")}),
+            serde_json::json!({"resumed":ssl.session_reused(),"version":match ssl.version_str(){"TLSv1.3"=>772,"TLSv1.2"=>771,_=>0},"cipher_suite":cipher,"proto":ssl.selected_alpn_protocol().map(|p|String::from_utf8_lossy(p).into_owned()).unwrap_or_default(),"server_name":ssl.servername(pingora::tls::ssl::NameType::HOST_NAME).unwrap_or(""),"key_exchange_group":crate::tls::negotiated_group(ssl).unwrap_or_default()}),
         )))
     }
 
@@ -690,15 +690,21 @@ mod tests {
             "203.0.113.7"
         );
     }
-    /// A self-signed certificate for `names` on the given curve, as PEM chain and key.
+    const ED448: openssl::nid::Nid = openssl::nid::Nid::from_raw(openssl_sys::NID_ED448);
+    /// A self-signed certificate for `names` on the given curve (or Ed448), as PEM chain
+    /// and key.
     fn certificate(names: &[&str], curve: openssl::nid::Nid) -> (String, String) {
         use openssl::{
             asn1::Asn1Time, bn::BigNum, ec::EcGroup, ec::EcKey, hash::MessageDigest,
             x509::X509NameBuilder, x509::extension::SubjectAlternativeName,
         };
-        let key =
+        let ed448 = curve == ED448;
+        let key = if ed448 {
+            PKey::generate_ed448().unwrap()
+        } else {
             PKey::from_ec_key(EcKey::generate(&EcGroup::from_curve_name(curve).unwrap()).unwrap())
-                .unwrap();
+                .unwrap()
+        };
         let mut name = X509NameBuilder::new().unwrap();
         name.append_entry_by_text("CN", names[0]).unwrap();
         let name = name.build();
@@ -719,7 +725,12 @@ mod tests {
         }
         let ext = san.build(&b.x509v3_context(None, None)).unwrap();
         b.append_extension(ext).unwrap();
-        b.sign(&key, MessageDigest::sha256()).unwrap();
+        let digest = if ed448 {
+            MessageDigest::null()
+        } else {
+            MessageDigest::sha256()
+        };
+        b.sign(&key, digest).unwrap();
         let pem = String::from_utf8(b.build().to_pem().unwrap()).unwrap();
         let key = String::from_utf8(key.private_key_to_pem_pkcs8().unwrap()).unwrap();
         (pem, key)
@@ -738,11 +749,15 @@ mod tests {
     fn bad_certificate_is_skipped_not_the_snapshot() {
         let state = state();
         let (wild, wild_key) = certificate(&["*.EXAMPLE.COM"], openssl::nid::Nid::X9_62_PRIME256V1);
-        let (p521, p521_key) = certificate(&["bad.example.org"], openssl::nid::Nid::SECP521R1);
+        // rustls can't sign with Ed448, so HTTP/3 can't serve it.
+        let (ed448, ed448_key) = certificate(&["bad.example.org"], ED448);
+        // aws-lc-rs signs with P-521 (ring could not).
+        let (p521, p521_key) = certificate(&["p521.example.org"], openssl::nid::Nid::SECP521R1);
         let mut snap = snapshot();
         snap.certificates = vec![
             entry(&["*.example.com"], &wild, &wild_key),
-            entry(&["bad.example.org"], &p521, &p521_key),
+            entry(&["bad.example.org"], &ed448, &ed448_key),
+            entry(&["p521.example.org"], &p521, &p521_key),
         ];
         let skipped = state.apply(snap).unwrap();
         assert_eq!(skipped, vec!["bad.example.org".to_string()]);
@@ -751,6 +766,7 @@ mod tests {
         assert!(c.certificate("App.Example.com").is_some());
         assert!(c.certificate("a.b.example.com").is_none());
         assert!(c.certificate("bad.example.org").is_none());
+        assert!(c.certificate("p521.example.org").is_some());
     }
     // Protocol 2: a certificate named by hash is used once fetched, and dropped from the
     // cache when no snapshot names it.
