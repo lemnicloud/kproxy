@@ -62,6 +62,10 @@ message Route {
   bool anubis_enabled = 12;
   bool wakeable = 13;
   string allocation = 14; // Ready cell IDs for rejecting stale idle reports.
+  // A header to set to the client address on every request, besides X-Real-IP and
+  // X-Forwarded-For, from the service's runtime (runtimes.client_ip_header), e.g.
+  // CF-Connecting-IP for apps written for Cloudflare. Empty sets none.
+  string client_ip_header = 15;
 }
 // In protocol 1 a snapshot carries each certificate's PEM. In protocol 2 it carries only
 // names and sha256, and the edge fetches what it lacks with GetCertificates.

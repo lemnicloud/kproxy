@@ -189,10 +189,13 @@ const CLOUDFLARE_HEADERS: &[&str] = &[
 
 /// Removes client-supplied address headers, keeps Cloudflare's from a trusted peer with
 /// `CF-Connecting-IP` set to the address kproxy worked out, and sets `Forwarded` to match
-/// the `X-Forwarded-*` headers.
+/// the `X-Forwarded-*` headers. A route's `client_ip_header` (from its service's runtime, e.g.
+/// `CF-Connecting-IP` for apps written for Cloudflare) is set to the client from any peer; a name
+/// that isn't a valid header is ignored.
 pub(crate) fn client_address_headers(
     req: &mut RequestHeader,
     trusted_peer: bool,
+    client_ip_header: &str,
     client: std::net::IpAddr,
     proto: &str,
     host: Option<&str>,
@@ -204,6 +207,9 @@ pub(crate) fn client_address_headers(
     }
     if trusted_peer && req.headers.contains_key("cf-connecting-ip") {
         req.insert_header("CF-Connecting-IP", client.to_string())?;
+    }
+    if let Ok(name) = http::HeaderName::from_bytes(client_ip_header.as_bytes()) {
+        req.insert_header(name, client.to_string())?;
     }
     let node = match client {
         std::net::IpAddr::V4(ip) => ip.to_string(),
@@ -780,6 +786,9 @@ impl ProxyHttp for Proxy {
         client_address_headers(
             req,
             trusted_peer,
+            ctx.route
+                .as_ref()
+                .map_or("", |r| r.client_ip_header.as_str()),
             ctx.client_ip,
             if ctx.tls { "https" } else { "http" },
             ctx.request["host"].as_str(),
@@ -1158,6 +1167,7 @@ mod tests {
         );
     }
     // K9: client-supplied address headers are removed; Cloudflare's survive from a trusted peer.
+    // A route's client_ip_header is set to the resolved client.
     #[test]
     fn client_address_headers_follow_trust() {
         let mut spoofed = RequestHeader::build("GET", b"/", None).unwrap();
@@ -1169,6 +1179,7 @@ mod tests {
         client_address_headers(
             &mut untrusted,
             false,
+            "",
             client,
             "https",
             Some("app.example.com"),
@@ -1182,13 +1193,51 @@ mod tests {
             "for=203.0.113.7;proto=https;host=\"app.example.com\""
         );
         let mut trusted = spoofed.clone();
-        client_address_headers(&mut trusted, true, client, "https", None).unwrap();
+        client_address_headers(&mut trusted, true, "", client, "https", None).unwrap();
         assert_eq!(trusted.headers["cf-connecting-ip"], "203.0.113.7");
         assert_eq!(trusted.headers["cf-ray"], "6.6.6.6");
         assert!(!trusted.headers.contains_key("x-client-ip"));
         let mut v6 = RequestHeader::build("GET", b"/", None).unwrap();
-        client_address_headers(&mut v6, false, "2001:db8::1".parse().unwrap(), "http", None)
-            .unwrap();
+        client_address_headers(
+            &mut v6,
+            false,
+            "",
+            "2001:db8::1".parse().unwrap(),
+            "http",
+            None,
+        )
+        .unwrap();
         assert_eq!(v6.headers["forwarded"], "for=\"[2001:db8::1]\";proto=http");
+        // A route's client_ip_header is set from any peer, never the client's own value.
+        let mut flagged = spoofed.clone();
+        client_address_headers(
+            &mut flagged,
+            false,
+            "CF-Connecting-IP",
+            client,
+            "https",
+            None,
+        )
+        .unwrap();
+        assert_eq!(flagged.headers["cf-connecting-ip"], "203.0.113.7");
+        assert!(!flagged.headers.contains_key("cf-ray"));
+        let mut flagged_v6 = RequestHeader::build("GET", b"/", None).unwrap();
+        client_address_headers(
+            &mut flagged_v6,
+            false,
+            "cf-connecting-ip",
+            "2001:db8::1".parse().unwrap(),
+            "http",
+            None,
+        )
+        .unwrap();
+        assert_eq!(flagged_v6.headers["cf-connecting-ip"], "2001:db8::1");
+        let mut custom = RequestHeader::build("GET", b"/", None).unwrap();
+        custom.insert_header("X-Client", "6.6.6.6").unwrap();
+        client_address_headers(&mut custom, false, "X-Client", client, "http", None).unwrap();
+        assert_eq!(custom.headers["x-client"], "203.0.113.7");
+        let mut invalid = RequestHeader::build("GET", b"/", None).unwrap();
+        client_address_headers(&mut invalid, false, "bad header", client, "http", None).unwrap();
+        assert_eq!(invalid.headers.len(), 1, "only Forwarded");
     }
 }
