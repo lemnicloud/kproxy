@@ -2,6 +2,7 @@
 name = "kproxy"
 version = "0.1.0"
 edition = "2024"
+license = "BSD-3-Clause"
 build = "build.rs"
 
 [dependencies]
