@@ -683,16 +683,6 @@ impl ProxyHttp for Proxy {
             );
             return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
         }
-        if !route.path.is_empty() && !route.exact && path.eq_ignore_ascii_case(&route.path) {
-            let query = s
-                .req_header()
-                .uri
-                .query()
-                .map(|q| format!("?{q}"))
-                .unwrap_or_default();
-            let location = format!("{path}/{query}");
-            return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
-        }
         let mut upstreams = route.upstreams;
         if let Some(id) = route.identity.as_ref() {
             ctx.activity = self.state.services.begin(&id.service_id);

@@ -648,6 +648,8 @@ mod tests {
         let state = state();
         state.apply(snapshot()).unwrap();
         let c = state.config.load_full().unwrap();
+        assert_eq!(c.route("app.example.com", "/api").unwrap().path, "/api");
+        assert_eq!(c.route("app.example.com", "/api/").unwrap().path, "/api");
         assert_eq!(c.route("app.example.com", "/api/x").unwrap().path, "/api");
         assert_eq!(c.route("app.example.com", "/API/x").unwrap().path, "/api");
         assert_eq!(c.route("app.example.com", "/apiculture").unwrap().path, "");
