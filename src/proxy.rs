@@ -223,6 +223,21 @@ pub(crate) fn client_address_headers(
     Ok(())
 }
 
+/// Where a request for exactly a stripped prefix route's path (`/api` for `/api`) is sent:
+/// `/api/`, keeping the query string and the client's case. Stripped, the target would get
+/// `/` while the browser stays on `/api`, so its relative links would resolve against the
+/// site root and miss the route. Without strip_path the target sees `/api` itself and
+/// serves it as it likes, so the bare prefix is proxied.
+fn slash_redirect(route: &Route, path: &str, query: Option<&str>) -> Option<String> {
+    (route.strip_path
+        && !route.exact
+        && !route.path.is_empty()
+        && path.eq_ignore_ascii_case(&route.path))
+    .then(|| {
+        let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+        format!("{path}/{query}")
+    })
+}
 fn is_tls(s: &Session) -> bool {
     s.digest().and_then(|d| d.ssl_digest.as_ref()).is_some()
 }
@@ -681,6 +696,9 @@ impl ProxyHttp for Proxy {
                     .map(|v| v.as_str())
                     .unwrap_or("/")
             );
+            return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
+        }
+        if let Some(location) = slash_redirect(&route, &path, s.req_header().uri.query()) {
             return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
         }
         let mut upstreams = route.upstreams;
@@ -1229,5 +1247,51 @@ mod tests {
         let mut invalid = RequestHeader::build("GET", b"/", None).unwrap();
         client_address_headers(&mut invalid, false, "bad header", client, "http", None).unwrap();
         assert_eq!(invalid.headers.len(), 1, "only Forwarded");
+    }
+
+    // A stripped prefix route redirects its bare path to the slash form, so relative links
+    // in the target's pages resolve under the prefix; other routes proxy it.
+    #[test]
+    fn bare_prefix_redirects_only_when_stripped() {
+        let route = |path: &str, strip_path, exact| Route {
+            hosts: vec!["app.example.com".into()],
+            path: path.into(),
+            upstreams: vec!["127.0.0.1:3000".into()],
+            strip_path,
+            exact,
+            ..Default::default()
+        };
+        let state = State::new("test".into(), 443);
+        state
+            .apply(crate::proto::Snapshot {
+                protocol_version: 1,
+                revision: "a".repeat(64),
+                routes: vec![
+                    route("/health", true, true),
+                    route("/api", true, false),
+                    route("/docs", false, false),
+                    route("", false, false),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        let c = state.config.load_full().unwrap();
+        let at = |path: &str, query| {
+            let r = c.route("app.example.com", path).unwrap();
+            (r.path.clone(), slash_redirect(r, path, query))
+        };
+        assert_eq!(
+            at("/api", Some("a=1&b=2")),
+            ("/api".into(), Some("/api/?a=1&b=2".into()))
+        );
+        assert_eq!(at("/API", None), ("/api".into(), Some("/API/".into())));
+        assert_eq!(at("/api/", Some("a=1")), ("/api".into(), None));
+        assert_eq!(at("/api/x", None), ("/api".into(), None));
+        assert_eq!(at("/docs", Some("a=1")), ("/docs".into(), None));
+        assert_eq!(at("/docs/", None), ("/docs".into(), None));
+        assert_eq!(at("/health", Some("a=1")), ("/health".into(), None));
+        assert_eq!(at("/health/", None), ("".into(), None));
+        assert_eq!(at("/apiculture", None), ("".into(), None));
+        assert_eq!(at("/", None), ("".into(), None));
     }
 }
