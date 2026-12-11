@@ -63,6 +63,19 @@ elif args[-1].startswith('sudo sh -s -- '):
         self.assertIn("Refusing to deploy", result.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_missing_host_is_rejected_before_connecting(self):
+        result = self.run_deploy(HOST="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Set HOST", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_make_deploy_requires_host_and_app(self):
+        for override in ("HOST=", "APP="):
+            result = subprocess.run(["make", "-n", "deploy", override], cwd=ROOT, env=self.env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(override[:-1] + " is not set", result.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_architecture_mismatch_is_rejected_before_connecting(self):
         result = self.run_deploy(TARGET="aarch64-unknown-freebsd")
         self.assertNotEqual(result.returncode, 0)

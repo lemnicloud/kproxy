@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
-host=${HOST:-edge.lemniskett.moe}
+host=${HOST:-}
+[ -n "$host" ] || { echo 'Set HOST to the SSH destination of the edge host, for example HOST=edge.example.com.' >&2; exit 1; }
 app=${APP:-/data/srv/apps/kproxy.service}
 target=${TARGET:-x86_64-unknown-freebsd}
 binary=${BINARY:-target/$target/release/kproxy}

@@ -1,4 +1,6 @@
 /target/
+/local.mk
 .env
 *.key
 __pycache__/
+.DS_Store

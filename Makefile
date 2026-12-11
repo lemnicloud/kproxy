@@ -1,10 +1,22 @@
-HOST            ?= edge.lemniskett.moe
-APP             ?= /data/srv/apps/kproxy.service
+# make deploy and make deploy-prebuilt need HOST (the SSH destination) and APP
+# (the service directory on the host). Pass them on the command line or keep
+# them in an untracked local.mk.
+-include local.mk
+
 TARGET          ?= x86_64-unknown-freebsd
 FREEBSD_RELEASE ?= 15.1-RELEASE
 SYSROOT         ?=
 CARGO_TARGET_DIR ?= target
 BINARY          ?= $(CARGO_TARGET_DIR)/$(TARGET)/release/kproxy
+
+ifneq ($(filter deploy deploy-prebuilt,$(MAKECMDGOALS)),)
+ifeq ($(strip $(HOST)),)
+$(error HOST is not set: run make deploy HOST=<ssh-destination> APP=<service-dir>, or set both in local.mk)
+endif
+ifeq ($(strip $(APP)),)
+$(error APP is not set: run make deploy HOST=<ssh-destination> APP=<service-dir>, or set both in local.mk)
+endif
+endif
 
 .PHONY: build build-freebsd deploy deploy-prebuilt test test-deploy check proto-check
 build:
