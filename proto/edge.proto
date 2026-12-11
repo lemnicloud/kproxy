@@ -38,8 +38,22 @@ message Snapshot {
   int64 storage_expires_unix_ms = 10;
   uint32 ondemand_idle_timeout_sec = 11;
   uint32 ondemand_wake_timeout_sec = 12;
+  repeated PageSite page_sites = 13;
+  string pages_domain = 14;
   reserved 7;
   reserved "challenge_upstream";
+}
+// A static website in a region's pages domain, served from a public S3 volume.
+message PageSite {
+  string page_id = 1;
+  string page_name = 2;
+  string namespace_id = 3;
+  string namespace_slug = 4;
+  string volume_id = 5;
+  string volume_name = 6;
+  bool spa = 7;
+  bool available = 8;
+  string logs_account_id = 9;
 }
 message Identity {
   string namespace_id = 1;

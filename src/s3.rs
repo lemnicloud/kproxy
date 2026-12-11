@@ -241,12 +241,12 @@ async fn channel(state: &State, endpoint: &str) -> anyhow::Result<tonic::transpo
     channels.insert(endpoint.to_string(), channel.clone());
     Ok(channel)
 }
-struct Transfer {
+pub(crate) struct Transfer {
     tx: tokio::sync::mpsc::Sender<sp::StorageRequest>,
     rx: tonic::Streaming<sp::StorageResponse>,
 }
 impl Transfer {
-    async fn open(
+    pub(crate) async fn open(
         state: &State,
         bucket: &StorageBucket,
         edge_id: &str,
@@ -296,13 +296,13 @@ impl Transfer {
             }
         }
     }
-    async fn recv(&mut self) -> anyhow::Result<sp::StorageResponse> {
+    pub(crate) async fn recv(&mut self) -> anyhow::Result<sp::StorageResponse> {
         tokio::time::timeout(Duration::from_secs(90), self.rx.message())
             .await??
             .ok_or_else(|| anyhow::anyhow!("incomplete storage response"))
     }
 }
-fn begin(
+pub(crate) fn begin(
     bucket: &StorageBucket,
     request: sp::SignedRequest,
     op: sp::Operation,

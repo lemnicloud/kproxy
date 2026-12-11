@@ -4,6 +4,7 @@ mod compression;
 mod control;
 mod crowdsec;
 mod ondemand;
+mod pages;
 mod proxy;
 mod quic;
 mod s3;

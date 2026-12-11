@@ -39,6 +39,7 @@ pub struct Context {
     proto: String,
     storage: Option<crate::proto::StorageBucket>,
     s3: bool,
+    page: Option<crate::proto::PageSite>,
     security: &'static str,
     body_buffered: bool,
     anubis_proxy: bool,
@@ -325,6 +326,7 @@ impl ProxyHttp for Proxy {
             proto: String::new(),
             storage: None,
             s3: false,
+            page: None,
             security: "off",
             body_buffered: false,
             anubis_proxy: false,
@@ -438,6 +440,53 @@ impl ProxyHttp for Proxy {
                 crate::s3::serve(&self.state, &config, s, &host, ctx.tls).await?;
             ctx.storage = bucket;
             return Ok(handled);
+        }
+        if let Some(config) = ctx.config.clone()
+            && let Some(site) = config.page(&host)
+            && (ctx.tls
+                || !s
+                    .req_header()
+                    .uri
+                    .path()
+                    .starts_with("/.well-known/acme-challenge/"))
+        {
+            ctx.page = Some(site.clone());
+            if !ctx.tls {
+                // Pages redirect plain HTTP to HTTPS, except ACME HTTP-01 challenges.
+                let target = s
+                    .req_header()
+                    .uri
+                    .path_and_query()
+                    .map(|v| v.as_str())
+                    .unwrap_or("/");
+                let location = format!("https://{host}{target}");
+                return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
+            }
+            let encoding = crate::compression::choose(&s.req_header().headers);
+            let mut normalized = s.req_header().clone();
+            normalized.remove_header("Accept-Encoding");
+            if let Ok(Some(name)) = encoding {
+                normalized.insert_header("Accept-Encoding", name)?;
+            }
+            if let Some(compression) = s.downstream_modules_ctx.get_mut::<ResponseCompression>() {
+                **compression = pingora::protocols::http::compression::ResponseCompressionCtx::new(
+                    4, false, false,
+                );
+                compression.request_filter(&normalized);
+            }
+            if encoding.is_err() {
+                return reply(
+                    &self.state,
+                    s,
+                    ctx,
+                    406,
+                    "No acceptable content encoding\n",
+                    "text/plain",
+                    None,
+                )
+                .await;
+            }
+            return crate::pages::serve(&self.state, &config, s, site, ctx.tls).await;
         }
         let encoding = crate::compression::choose(&s.req_header().headers);
         let mut normalized = s.req_header().clone();
@@ -966,6 +1015,14 @@ impl ProxyHttp for Proxy {
                 record["volume_name"] = json!(bucket.name);
             }
             record["logs_account_id"] = json!(bucket.logs_account_id);
+        }
+        if let Some(page) = &ctx.page {
+            record["namespace_id"] = json!(page.namespace_id);
+            record["page_id"] = json!(page.page_id);
+            record["page_name"] = json!(page.page_name);
+            record["volume_id"] = json!(page.volume_id);
+            record["volume_name"] = json!(page.volume_name);
+            record["logs_account_id"] = json!(page.logs_account_id);
         }
         println!("{}", log_line(record));
     }

@@ -1,4 +1,4 @@
-use crate::proto::{Route, Snapshot};
+use crate::proto::{PageSite, Route, Snapshot, StorageBucket};
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwapOption;
 use ipnet::IpNet;
@@ -8,7 +8,7 @@ use pingora::tls::{
 };
 use rustls::{crypto::aws_lc_rs::sign::any_supported_type, sign::CertifiedKey};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{Arc, atomic::AtomicUsize},
     time::Instant,
@@ -38,6 +38,10 @@ pub struct Config {
     /// The first certificate for each exact name, and for each wildcard suffix.
     exact_certificates: HashMap<String, usize>,
     wildcard_certificates: HashMap<String, usize>,
+    /// Page sites by full lowercase host.
+    pages: HashMap<String, PageSite>,
+    /// The S3 bucket of each volume a page serves.
+    buckets_by_volume: HashMap<String, StorageBucket>,
 }
 pub struct Upstream {
     pub active: AtomicUsize,
@@ -248,6 +252,54 @@ impl State {
                 bail!("invalid storage identity")
             }
         }
+        if snapshot.pages_domain.is_empty() {
+            if !snapshot.page_sites.is_empty() {
+                bail!("page sites without a pages domain")
+            }
+        } else {
+            validate_host(&snapshot.pages_domain)?;
+            if !snapshot.storage_domain.is_empty()
+                && nested(&snapshot.pages_domain, &snapshot.storage_domain)
+            {
+                bail!("pages domain nests with the storage domain")
+            }
+        }
+        let mut page_hosts = HashSet::new();
+        let route_hosts: HashSet<&str> = snapshot
+            .routes
+            .iter()
+            .flat_map(|r| r.hosts.iter().map(String::as_str))
+            .collect();
+        for site in &snapshot.page_sites {
+            if site.page_id.is_empty() || site.namespace_id.is_empty() || site.volume_id.is_empty()
+            {
+                bail!("invalid page identity")
+            }
+            validate_host(&site.page_name)?;
+            validate_host(&site.namespace_slug)?;
+            if site
+                .logs_account_id
+                .parse::<u32>()
+                .map(|n| n.to_string())
+                .ok()
+                .as_ref()
+                != Some(&site.logs_account_id)
+            {
+                bail!("invalid page log account")
+            }
+            let host = format!(
+                "{}.{}.{}",
+                site.page_name, site.namespace_slug, snapshot.pages_domain
+            )
+            .to_ascii_lowercase();
+            validate_host(&host)?;
+            if !page_hosts.insert(host.clone()) {
+                bail!("duplicate page host")
+            }
+            if route_hosts.contains(host.as_str()) {
+                bail!("page host collides with a route")
+            }
+        }
         let mut certificates = Vec::new();
         let mut skipped = Vec::new();
         let mut used = std::collections::HashSet::new();
@@ -349,6 +401,19 @@ impl Config {
                 }
             }
         }
+        let mut pages = HashMap::new();
+        for site in &snapshot.page_sites {
+            let host = format!(
+                "{}.{}.{}",
+                site.page_name, site.namespace_slug, snapshot.pages_domain
+            )
+            .to_ascii_lowercase();
+            pages.insert(host, site.clone());
+        }
+        let mut buckets_by_volume = HashMap::new();
+        for bucket in &snapshot.storage_buckets {
+            buckets_by_volume.insert(bucket.volume_id.clone(), bucket.clone());
+        }
         Self {
             snapshot,
             certificates,
@@ -357,7 +422,15 @@ impl Config {
             wildcard_routes,
             exact_certificates,
             wildcard_certificates,
+            pages,
+            buckets_by_volume,
         }
+    }
+    pub fn page(&self, host: &str) -> Option<&PageSite> {
+        self.pages.get(&host.to_ascii_lowercase())
+    }
+    pub fn bucket_for_volume(&self, volume_id: &str) -> Option<&StorageBucket> {
+        self.buckets_by_volume.get(volume_id)
     }
     pub fn route(&self, host: &str, path: &str) -> Option<&Route> {
         let host = host.to_ascii_lowercase();
@@ -490,6 +563,10 @@ fn parse_material(certificate_pem: &str, private_key_pem: &str) -> Result<Materi
         quic,
         sans,
     })
+}
+// nested reports whether a equals b or one is a subdomain of the other.
+fn nested(a: &str, b: &str) -> bool {
+    a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
 }
 pub fn validate_host(host: &str) -> Result<()> {
     let h = host.strip_prefix("*.").unwrap_or(host);
@@ -839,6 +916,80 @@ mod tests {
         );
         assert!(c.route("a.b.example.com", "/").is_none());
         assert!(c.route("example.com", "/").is_none());
+    }
+    #[test]
+    fn page_sites_validate_and_index() {
+        let state = state();
+        let mut snap = snapshot();
+        snap.storage_domain = "s3.example.com".into();
+        snap.pages_domain = "pages.example.com".into();
+        snap.storage_buckets.push(crate::proto::StorageBucket {
+            namespace_id: "ns".into(),
+            namespace_slug: "tenant".into(),
+            volume_id: "volume".into(),
+            name: "data".into(),
+            runner_id: "runner".into(),
+            endpoint: "10.0.0.10:7444".into(),
+            instance_id: "instance".into(),
+            edge_token: "a".repeat(64),
+            logs_account_id: "7".into(),
+            ..Default::default()
+        });
+        snap.page_sites.push(crate::proto::PageSite {
+            page_id: "page".into(),
+            page_name: "blog".into(),
+            namespace_id: "ns".into(),
+            namespace_slug: "tenant".into(),
+            volume_id: "volume".into(),
+            volume_name: "data".into(),
+            spa: true,
+            available: true,
+            logs_account_id: "7".into(),
+        });
+        state.apply(snap.clone()).unwrap();
+        let config = state.config.load_full().unwrap();
+        assert_eq!(
+            config
+                .page("BLOG.TENANT.PAGES.EXAMPLE.COM")
+                .unwrap()
+                .page_id,
+            "page"
+        );
+        assert!(config.page("other.tenant.pages.example.com").is_none());
+        assert_eq!(config.bucket_for_volume("volume").unwrap().name, "data");
+
+        // Each bad entry keeps the previous snapshot.
+        let mut bad = snap.clone();
+        bad.pages_domain = "".into();
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites[0].page_name = "bad_name".into();
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites[0].logs_account_id = "07".into();
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.pages_domain = "pages.s3.example.com".into();
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.routes.push(crate::proto::Route {
+            hosts: vec!["blog.tenant.pages.example.com".into()],
+            ..Default::default()
+        });
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites.push(bad.page_sites[0].clone());
+        assert!(state.apply(bad).is_err());
+        assert_eq!(
+            state
+                .config
+                .load_full()
+                .unwrap()
+                .page("blog.tenant.pages.example.com")
+                .unwrap()
+                .page_id,
+            "page"
+        );
     }
     #[test]
     fn pages_are_real_html() {

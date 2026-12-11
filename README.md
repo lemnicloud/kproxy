@@ -46,6 +46,7 @@ angelbase is a Heroku- and Fly.io-style platform as a service built on FreeBSD j
 - **On-demand services.** For routes the backend marks as wakeable, kproxy reports services that have been idle for the snapshot's idle timeout and, when a request arrives with no ready cell, asks the backend to wake the service and waits up to the wake timeout.
 - **Custom domains and ACME.** HTTP-01 challenge lookups go to the backend over authenticated gRPC; the backend decides which domains are eligible.
 - **Direct S3.** For opted-in namespaces, S3 requests stream directly to the runner that holds the volume; ListBuckets is a backend metadata call.
+- **Static sites.** Page hosts serve a public S3 volume as a website: `index.html`, clean URLs, an optional SPA fallback and a `404.html`, with real content types, caching and compression.
 - **Public traffic profiles.** Operator-defined profiles provide CrowdSec IP bans, CrowdSec AppSec inspection, and Anubis forward authentication. Profiles apply to a service's hostname, custom domains and routes.
 - **Headers.** Forwarding, identity and security headers, response compression, and built-in error pages. Split `Cookie` fields are joined with `; ` for HTTP/1.1 upstreams and across the HTTP/3 bridge; `Set-Cookie` fields stay separate. Cookie values are never parsed or logged.
 - **Access logs.** JSON lines on stdout in the Caddy access-log shape, with trusted tenant and service fields. Cookies and credentials are redacted. Process messages go to stderr.
@@ -231,7 +232,8 @@ APP  ?= /data/srv/apps/kproxy.service
 src/main.rs            options, listeners, admin endpoints
 src/control.rs         backend gRPC client (Watch, Report, certificates, ACME)
 src/state.rs           snapshot validation and routing state
-src/proxy.rs           Pingora request pipeline, headers, pages, access logs
+src/proxy.rs           Pingora request pipeline, headers, access logs
+src/pages.rs           static sites served from S3 volumes
 src/quic.rs            HTTP/3 listener and loopback bridge
 src/tls.rs             TLS configuration and certificate resolution
 src/s3.rs              direct S3 streaming to runners
