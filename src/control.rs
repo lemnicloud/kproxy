@@ -240,9 +240,9 @@ mod tests {
     #[test]
     fn explicit_plaintext_and_tls_endpoints() {
         for (url, accepted) in [
-            ("10.67.67.1:7443", true),
+            ("10.0.0.10:7443", true),
             ("backend.internal:7443", true),
-            ("http://10.67.67.1:7443", true),
+            ("http://10.0.0.10:7443", true),
             ("http://backend.internal:7443", true),
             ("http://[fd67::1]:7443", true),
             ("https://backend.internal:7443", true),

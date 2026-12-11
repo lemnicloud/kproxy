@@ -610,7 +610,7 @@ mod tests {
             volume_id: "volume".into(),
             name: "path_style".into(),
             runner_id: "runner".into(),
-            endpoint: "10.67.67.1:7444".into(),
+            endpoint: "10.0.0.10:7444".into(),
             instance_id: "instance".into(),
             edge_token: "a".repeat(64),
             logs_account_id: "7".into(),
@@ -619,8 +619,8 @@ mod tests {
         state.apply(snap.clone()).unwrap();
         for endpoint in [
             "http://203.0.113.1:7444",
-            "http://user@10.67.67.1:7444",
-            "http://10.67.67.1:7444/path",
+            "http://user@10.0.0.10:7444",
+            "http://10.0.0.10:7444/path",
             "http://0.0.0.0:7444",
         ] {
             let mut bad = snap.clone();
