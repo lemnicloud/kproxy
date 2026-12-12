@@ -55,7 +55,7 @@ pub async fn serve(
             session,
             tls,
             405,
-            crate::proxy::not_found(),
+            crate::proxy::page_not_found(),
             "no-cache",
         )
         .await;
@@ -81,7 +81,7 @@ pub async fn serve(
                 session,
                 tls,
                 status,
-                crate::proxy::not_found(),
+                crate::proxy::page_not_found(),
                 "no-cache",
             )
             .await;
@@ -126,7 +126,7 @@ pub async fn serve(
                     session,
                     tls,
                     502,
-                    crate::proxy::unavailable(),
+                    crate::proxy::page_unavailable(),
                     "no-store",
                 )
                 .await;
@@ -204,7 +204,7 @@ pub async fn serve(
                     session,
                     tls,
                     502,
-                    crate::proxy::unavailable(),
+                    crate::proxy::page_unavailable(),
                     "no-store",
                 )
                 .await;
@@ -216,7 +216,7 @@ pub async fn serve(
         session,
         tls,
         404,
-        crate::proxy::not_found(),
+        crate::proxy::page_not_found(),
         "no-cache",
     )
     .await
@@ -465,7 +465,7 @@ async fn map_error(state: &State, session: &mut Session, tls: bool, status: u16)
                 session,
                 tls,
                 400,
-                crate::proxy::not_found(),
+                crate::proxy::page_not_found(),
                 "no-cache",
             )
             .await
@@ -477,7 +477,7 @@ async fn map_error(state: &State, session: &mut Session, tls: bool, status: u16)
                 session,
                 tls,
                 502,
-                crate::proxy::unavailable(),
+                crate::proxy::page_unavailable(),
                 "no-store",
             )
             .await
@@ -525,7 +525,7 @@ async fn unavailable(state: &State, session: &mut Session, tls: bool) -> Result<
         session,
         tls,
         503,
-        crate::proxy::unavailable(),
+        crate::proxy::page_unavailable(),
         "no-store",
     )
     .await

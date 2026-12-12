@@ -1133,7 +1133,13 @@ mod tests {
     }
     #[test]
     fn pages_are_real_html() {
-        for page in [crate::proxy::not_found(), crate::proxy::unavailable()] {
+        for page in [
+            crate::proxy::not_found(),
+            crate::proxy::unavailable(),
+            crate::proxy::page_not_found(),
+            crate::proxy::page_missing(),
+            crate::proxy::page_unavailable(),
+        ] {
             assert!(page.starts_with("<!doctype html>\n"));
             assert!(page.contains("<html lang=\"en\">"));
             assert!(!page.contains("\\n<html"));

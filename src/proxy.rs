@@ -305,6 +305,17 @@ pub fn not_found() -> &'static str {
 pub fn unavailable() -> &'static str {
     include_str!("../html/5xx.html")
 }
+/// The page error documents: a site has no file at a path, no site answers on a pages-domain
+/// host, or a site can't serve right now. They say "site", not "service".
+pub fn page_not_found() -> &'static str {
+    include_str!("../html/page-404.html")
+}
+pub fn page_missing() -> &'static str {
+    include_str!("../html/page-missing.html")
+}
+pub fn page_unavailable() -> &'static str {
+    include_str!("../html/page-5xx.html")
+}
 pub fn forbidden() -> &'static str {
     include_str!("../html/403.html")
 }
@@ -612,12 +623,21 @@ impl ProxyHttp for Proxy {
             .await;
         };
         let Some(route) = ctx.route.clone() else {
+            // A host under the pages domain with no page is a missing site, not a service.
+            let on_pages = ctx.config.as_ref().is_some_and(|config| {
+                let domain = &config.snapshot.pages_domain;
+                !domain.is_empty() && host.to_ascii_lowercase().ends_with(&format!(".{domain}"))
+            });
             return reply(
                 &self.state,
                 s,
                 ctx,
                 404,
-                not_found(),
+                if on_pages {
+                    page_missing()
+                } else {
+                    not_found()
+                },
                 "text/html; charset=utf-8",
                 None,
             )
