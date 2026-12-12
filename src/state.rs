@@ -327,6 +327,9 @@ impl State {
                 }
                 custom.insert(hostname);
             }
+            if !valid_page_root(&site.root) {
+                bail!("invalid page root")
+            }
             if !site.redirect_host.is_empty() {
                 let redirect = site.redirect_host.to_ascii_lowercase();
                 validate_host(&redirect)?;
@@ -640,6 +643,21 @@ pub fn validate_host(host: &str) -> Result<()> {
     };
     Ok(())
 }
+/// valid_page_root accepts what the backend stores: empty, or plain segments joined by `/`,
+/// with no empty, `.` or `..` segment, no backslash or control character, and at most 200
+/// bytes.
+fn valid_page_root(root: &str) -> bool {
+    root.is_empty()
+        || (root.len() <= 200
+            && root.split('/').all(|segment| {
+                !segment.is_empty()
+                    && segment != "."
+                    && segment != ".."
+                    && !segment.contains('\\')
+                    && !segment.chars().any(char::is_control)
+            }))
+}
+
 /// validate_label accepts one DNS label: no dots and no wildcard.
 fn validate_label(label: &str) -> Result<()> {
     if label.contains('.') || label.starts_with('*') {
@@ -1017,6 +1035,7 @@ mod tests {
                 domain_id: "domain".into(),
             }],
             redirect_host: "shop.example.com".into(),
+            root: "static".into(),
         });
         state.apply(snap.clone()).unwrap();
         let config = state.config.load_full().unwrap();
@@ -1090,6 +1109,11 @@ mod tests {
         let mut bad = snap.clone();
         bad.page_sites[0].redirect_host = "other.example.com".into();
         assert!(state.apply(bad).is_err());
+        for root in ["/static", "static/", "a//b", "../x", "a/./b", "a\\b"] {
+            let mut bad = snap.clone();
+            bad.page_sites[0].root = root.into();
+            assert!(state.apply(bad).is_err(), "{root}");
+        }
         let mut bad = snap.clone();
         bad.page_sites[0].domains.push(crate::proto::PageDomain {
             hostname: "shop.example.com".into(),

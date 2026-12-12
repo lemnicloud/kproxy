@@ -97,6 +97,7 @@ pub async fn serve(
             Candidate::RedirectIfExists(key, location) => (key, "HEAD".to_string(), Some(location)),
             Candidate::SpaIndex => ("index.html".to_string(), method.as_str().to_string(), None),
         };
+        let key = rooted(&site.root, &key);
         if miss(&site.page_id, &key) {
             continue;
         }
@@ -166,11 +167,12 @@ pub async fn serve(
         return respond(state, session, tls, transfer, result, &key, status).await;
     }
     // No candidate matched: serve the site's own 404 document when it has one.
-    if !miss(&site.page_id, "404.html") {
+    let not_found = rooted(&site.root, "404.html");
+    if !miss(&site.page_id, &not_found) {
         let request = storage_request(
             bucket,
             &config.snapshot.storage_domain,
-            "404.html",
+            &not_found,
             method.as_str(),
             None,
         );
@@ -186,12 +188,12 @@ pub async fn serve(
                     return respond(state, session, tls, transfer, result, "404.html", 404).await;
                 }
                 if result.status == 404 {
-                    record_miss(&site.page_id, "404.html");
+                    record_miss(&site.page_id, &not_found);
                 } else if result.status != 400 {
                     return map_error(state, session, tls, result.status as u16).await;
                 }
             }
-            Ok(Opened::Failed(404)) => record_miss(&site.page_id, "404.html"),
+            Ok(Opened::Failed(404)) => record_miss(&site.page_id, &not_found),
             Ok(Opened::Failed(400)) => {}
             Ok(Opened::Failed(status)) => {
                 return map_error(state, session, tls, status).await;
@@ -307,6 +309,16 @@ fn candidates(path: &str, spa: bool) -> Vec<Candidate> {
         out.push(Candidate::SpaIndex);
     }
     out
+}
+
+/// rooted is a candidate's key inside the page's root folder. The backend stores the root
+/// without leading or trailing slashes, and the snapshot check refuses anything else.
+fn rooted(root: &str, key: &str) -> String {
+    if root.is_empty() {
+        key.to_string()
+    } else {
+        format!("{root}/{key}")
+    }
 }
 
 /// storage_request builds the runner request in the S3 host's shape: the bucket in the
@@ -1058,6 +1070,16 @@ mod tests {
         }
         assert!(!cache.contains("page", "key", now));
         assert!(cache.contains("page", &format!("fill{}", MISS_MAX - 1), now));
+    }
+
+    #[test]
+    fn keys_sit_inside_the_root() {
+        assert_eq!(rooted("", "index.html"), "index.html");
+        assert_eq!(rooted("static", "index.html"), "static/index.html");
+        assert_eq!(
+            rooted("build/site", "docs/about.html"),
+            "build/site/docs/about.html"
+        );
     }
 
     #[test]

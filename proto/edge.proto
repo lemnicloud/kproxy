@@ -57,6 +57,9 @@ message PageSite {
   repeated PageDomain domains = 10;
   // The page's default address redirects here when set: one verified, active domain.
   string redirect_host = 11;
+  // The folder in the volume the page serves, without leading or trailing slashes. Empty is
+  // the volume's top level.
+  string root = 12;
 }
 // A verified custom hostname served by the same page.
 message PageDomain {
