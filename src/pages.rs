@@ -79,7 +79,7 @@ pub async fn serve(
         if miss(&site.page_id, &key) {
             continue;
         }
-        let range = if spa_index {
+        let range = if spa_index || redirect.is_some() {
             None
         } else {
             client_range.as_deref()
@@ -112,13 +112,15 @@ pub async fn serve(
         };
         let (transfer, result) = match opened {
             Opened::Ready(ready) => *ready,
-            Opened::Failed(status) => {
-                if status == 404 {
-                    record_miss(&site.page_id, &key);
-                    continue;
-                }
-                return map_error(state, session, tls, status).await;
+            Opened::Failed(404) => {
+                record_miss(&site.page_id, &key);
+                continue;
             }
+            // normalize already refused unsafe paths, so a 400 here means the key is a
+            // directory or sits under a file: not this candidate. It isn't cached, because
+            // the same key can become a file on the next upload.
+            Opened::Failed(400) => continue,
+            Opened::Failed(status) => return map_error(state, session, tls, status).await,
         };
         match result.status {
             200 | 206 => {}
@@ -126,6 +128,7 @@ pub async fn serve(
                 record_miss(&site.page_id, &key);
                 continue;
             }
+            400 => continue,
             416 => {
                 return range_not_satisfiable(state, session, tls, result.total_size).await;
             }
@@ -163,11 +166,12 @@ pub async fn serve(
                 }
                 if result.status == 404 {
                     record_miss(&site.page_id, "404.html");
-                } else {
+                } else if result.status != 400 {
                     return map_error(state, session, tls, result.status as u16).await;
                 }
             }
             Ok(Opened::Failed(404)) => record_miss(&site.page_id, "404.html"),
+            Ok(Opened::Failed(400)) => {}
             Ok(Opened::Failed(status)) => {
                 return map_error(state, session, tls, status).await;
             }
@@ -274,7 +278,7 @@ fn candidates(path: &str, spa: bool) -> Vec<Candidate> {
             out.push(Candidate::Object(format!("{key}.html")));
             out.push(Candidate::RedirectIfExists(
                 format!("{key}/index.html"),
-                format!("{path}/"),
+                format!("/{}/", encode_key(key)),
             ));
         }
     }
@@ -348,14 +352,21 @@ fn valid_range(value: &str) -> Option<&str> {
         return None;
     }
     let (first, last) = rest.split_once('-')?;
+    // The runner parses signed 64-bit decimals and refuses an end of i64::MAX.
+    let number = |text: &str| -> Option<i64> {
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
     if first.is_empty() {
-        let suffix: u64 = last.parse().ok()?;
+        let suffix = number(last)?;
         return (suffix > 0).then_some(value);
     }
-    let start: u64 = first.parse().ok()?;
+    let start = number(first)?;
     if !last.is_empty() {
-        let end: u64 = last.parse().ok()?;
-        if end < start {
+        let end = number(last)?;
+        if end < start || end == i64::MAX {
             return None;
         }
     }
@@ -374,17 +385,27 @@ async fn open(
     operation: sp::Operation,
 ) -> anyhow::Result<Opened> {
     let edge_id = crate::control::edge_id(state).unwrap_or_default();
-    let mut transfer = Transfer::open(
+    // A stream that can't be opened is an outage, like the S3 host's 503.
+    let Ok(mut transfer) = Transfer::open(
         state,
         bucket,
         &edge_id,
         begin(bucket, request, operation, Vec::new()),
     )
-    .await?;
+    .await
+    else {
+        return Ok(Opened::Failed(503));
+    };
     let admission = match transfer.recv().await?.body {
         Some(sp::storage_response::Body::Ready(admission)) => admission,
+        // A refusal before admission is about the bucket, not the key: a runner whose policy
+        // lags the snapshot answers NoSuchBucket, which must not read as a missing file.
         Some(sp::storage_response::Body::Result(result)) => {
-            return Ok(Opened::Failed(result.status.max(0) as u16));
+            let status = match result.status.max(0) as u16 {
+                404 => 503,
+                status => status,
+            };
+            return Ok(Opened::Failed(status));
         }
         _ => anyhow::bail!("unexpected storage response"),
     };
@@ -416,7 +437,7 @@ async fn map_error(state: &State, session: &mut Session, tls: bool, status: u16)
             )
             .await
         }
-        403 => unavailable(state, session, tls).await,
+        403 | 503 => unavailable(state, session, tls).await,
         _ => {
             error(
                 state,
@@ -517,24 +538,24 @@ async fn respond(
     let head = session.req_header().method == http::Method::HEAD;
     let content_type = content_type(key);
     let cache = cache_control(content_type, status);
-    let range = client_range(&session.req_header().headers, &session.req_header().method);
-    let if_none_match = session
-        .req_header()
-        .headers
-        .get("if-none-match")
-        .and_then(|value| value.to_str().ok());
-    let not_modified = match if_none_match {
-        Some(header) => etag_matches(header, &result.etag),
-        None => {
-            range.is_none()
-                && session
-                    .req_header()
-                    .headers
-                    .get("if-modified-since")
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| not_modified_since(value, result.modified_unix_ms))
-        }
-    };
+    let headers = &session.req_header().headers;
+    let if_none_match: Vec<&str> = headers
+        .get_all("if-none-match")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    // A fallback 404 document is never "not modified": the client asked for another URL.
+    let not_modified = status != 404
+        && if !if_none_match.is_empty() {
+            if_none_match
+                .iter()
+                .any(|header| etag_matches(header, &result.etag))
+        } else {
+            headers
+                .get("if-modified-since")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| not_modified_since(value, result.modified_unix_ms))
+        };
     if not_modified {
         return write_not_modified(state, session, tls, &result, cache).await;
     }
@@ -709,7 +730,10 @@ fn cache_control(content_type: &str, status: u16) -> &'static str {
 #[derive(Default)]
 struct MissCache {
     entries: HashMap<(String, String), Instant>,
-    order: VecDeque<(String, String)>,
+    /// order holds every insertion with its time, oldest first. An item whose time no longer
+    /// matches `entries` is stale (expired or re-inserted) and is dropped without touching
+    /// the map.
+    order: VecDeque<((String, String), Instant)>,
 }
 
 impl MissCache {
@@ -727,16 +751,28 @@ impl MissCache {
 
     fn insert(&mut self, page: &str, key: &str, now: Instant) {
         let id = (page.to_string(), key.to_string());
-        if self.entries.insert(id.clone(), now).is_none() {
-            self.order.push_back(id);
-        }
-        while self.entries.len() > MISS_MAX {
-            match self.order.pop_front() {
-                Some(old) => {
-                    self.entries.remove(&old);
-                }
-                None => break,
+        self.entries.insert(id.clone(), now);
+        self.order.push_back((id, now));
+        // Insertions are in time order, so expired items sit at the front. Dropping them
+        // bounds the queue to the last TTL's inserts.
+        while let Some((_, at)) = self.order.front() {
+            if now.saturating_duration_since(*at) < MISS_TTL {
+                break;
             }
+            self.pop_front();
+        }
+        while self.entries.len() > MISS_MAX && !self.order.is_empty() {
+            self.pop_front();
+        }
+    }
+
+    /// pop_front drops the oldest queue item and its map entry when the entry is still that
+    /// insertion.
+    fn pop_front(&mut self) {
+        if let Some((old, at)) = self.order.pop_front()
+            && self.entries.get(&old) == Some(&at)
+        {
+            self.entries.remove(&old);
         }
     }
 }
@@ -895,6 +931,10 @@ mod tests {
             "items=0-1",
             "bytes=0-1,4-5",
             "bytes= 0-1",
+            "bytes=+1-2",
+            "bytes=0-9223372036854775807",
+            "bytes=0-9223372036854775808",
+            "bytes=18446744073709551615-",
         ] {
             assert_eq!(valid_range(bad), None, "{bad}");
         }
@@ -979,5 +1019,32 @@ mod tests {
         }
         assert!(!cache.contains("page", "key", now));
         assert!(cache.contains("page", &format!("fill{}", MISS_MAX - 1), now));
+    }
+
+    #[test]
+    fn miss_cache_queue_stays_bounded() {
+        let start = Instant::now();
+        let mut cache = MissCache::default();
+        // One path missed again every TTL for a long time must not grow the queue.
+        for round in 0..1000u64 {
+            let now = start + MISS_TTL * round as u32;
+            assert!(!cache.contains("page", "about", now));
+            cache.insert("page", "about", now);
+        }
+        assert_eq!(cache.order.len(), 1);
+        // A re-inserted key keeps its newer time when its old queue item is dropped.
+        let mut cache = MissCache::default();
+        cache.insert("page", "a", start);
+        cache.insert("page", "a", start + Duration::from_secs(5));
+        cache.insert("page", "b", start + MISS_TTL);
+        assert!(cache.contains("page", "a", start + MISS_TTL));
+    }
+
+    #[test]
+    fn redirects_encode_the_location() {
+        assert_eq!(
+            candidates("/my docs/é", false)[2],
+            Candidate::RedirectIfExists("my docs/é/index.html".into(), "/my%20docs/%C3%A9/".into())
+        );
     }
 }

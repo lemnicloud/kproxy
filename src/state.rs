@@ -201,6 +201,7 @@ impl State {
             validate_host(&snapshot.storage_domain)?;
         }
         let mut buckets = std::collections::HashSet::new();
+        let mut bucket_volumes = std::collections::HashSet::new();
         for bucket in &snapshot.storage_buckets {
             validate_host(&format!(
                 "{}.{}",
@@ -248,6 +249,7 @@ impl State {
                     .as_ref()
                     != Some(&bucket.logs_account_id)
                 || !buckets.insert((&bucket.namespace_slug, &bucket.name))
+                || !bucket_volumes.insert(&bucket.volume_id)
             {
                 bail!("invalid storage identity")
             }
@@ -275,8 +277,8 @@ impl State {
             {
                 bail!("invalid page identity")
             }
-            validate_host(&site.page_name)?;
-            validate_host(&site.namespace_slug)?;
+            validate_label(&site.page_name)?;
+            validate_label(&site.namespace_slug)?;
             if site
                 .logs_account_id
                 .parse::<u32>()
@@ -584,6 +586,13 @@ pub fn validate_host(host: &str) -> Result<()> {
     };
     Ok(())
 }
+/// validate_label accepts one DNS label: no dots and no wildcard.
+fn validate_label(label: &str) -> Result<()> {
+    if label.contains('.') || label.starts_with('*') {
+        bail!("invalid hostname label")
+    }
+    validate_host(label)
+}
 fn validate_upstream(s: &str) -> Result<()> {
     let a: std::net::SocketAddr = s.parse().context("upstream must be an IP:port")?;
     if a.port() == 0 {
@@ -707,6 +716,10 @@ mod tests {
         let mut bad = snap.clone();
         bad.storage_buckets[0].logs_account_id = "07".into();
         assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.storage_buckets.push(bad.storage_buckets[0].clone());
+        bad.storage_buckets[1].name = "other".into();
+        assert!(state.apply(bad).is_err(), "two buckets for one volume");
         snap.storage_buckets.push(snap.storage_buckets[0].clone());
         assert!(state.apply(snap).is_err());
         assert_eq!(
@@ -965,6 +978,14 @@ mod tests {
         let mut bad = snap.clone();
         bad.page_sites[0].page_name = "bad_name".into();
         assert!(state.apply(bad).is_err());
+        for label in ["a.b", "*.blog"] {
+            let mut bad = snap.clone();
+            bad.page_sites[0].page_name = label.into();
+            assert!(state.apply(bad).is_err(), "{label}");
+            let mut bad = snap.clone();
+            bad.page_sites[0].namespace_slug = label.into();
+            assert!(state.apply(bad).is_err(), "{label}");
+        }
         let mut bad = snap.clone();
         bad.page_sites[0].logs_account_id = "07".into();
         assert!(state.apply(bad).is_err());
