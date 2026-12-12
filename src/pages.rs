@@ -17,6 +17,7 @@ use std::{
 };
 
 const MAX_PATH: usize = 1024;
+const DOMAIN_PROBE: &str = "/.well-known/angelbase/domain";
 const MISS_TTL: Duration = Duration::from_secs(10);
 const MISS_MAX: usize = 10_000;
 
@@ -25,8 +26,28 @@ pub async fn serve(
     config: &Arc<Config>,
     session: &mut Session,
     site: &PageSite,
+    host: &str,
     tls: bool,
 ) -> Result<bool> {
+    // The HTTPS readiness probe is answered on a custom hostname before anything else, even
+    // while the page itself can't serve. The default address doesn't answer it.
+    if let Some(domain_id) = config.page_domain(host)
+        && session.req_header().uri.path() == DOMAIN_PROBE
+    {
+        return probe(state, session, tls, domain_id).await;
+    }
+    // The default address redirects to its verified custom domain, on every method.
+    if !site.redirect_host.is_empty() && host.eq_ignore_ascii_case(&config.page_default_host(site))
+    {
+        let target = session
+            .req_header()
+            .uri
+            .path_and_query()
+            .map(|v| v.as_str())
+            .unwrap_or("/");
+        let location = format!("https://{}{target}", site.redirect_host);
+        return redirect_308(state, session, tls, &location).await;
+    }
     let method = session.req_header().method.clone();
     if method != http::Method::GET && method != http::Method::HEAD {
         return error(
@@ -465,6 +486,24 @@ async fn range_not_satisfiable(
     session
         .write_response_header(Box::new(header), true)
         .await?;
+    Ok(true)
+}
+
+async fn probe(state: &State, session: &mut Session, tls: bool, domain_id: &str) -> Result<bool> {
+    let mut header = ResponseHeader::build(200, Some(4))?;
+    crate::proxy::defaults(state, &mut header, tls)?;
+    header.insert_header("Content-Type", "text/plain; charset=utf-8")?;
+    header.insert_header("Content-Length", domain_id.len().to_string())?;
+    header.insert_header("Cache-Control", "no-store")?;
+    let head = session.req_header().method == http::Method::HEAD;
+    session
+        .write_response_header(Box::new(header), head || domain_id.is_empty())
+        .await?;
+    if !head && !domain_id.is_empty() {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(domain_id.as_bytes())), true)
+            .await?;
+    }
     Ok(true)
 }
 

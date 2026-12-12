@@ -38,8 +38,10 @@ pub struct Config {
     /// The first certificate for each exact name, and for each wildcard suffix.
     exact_certificates: HashMap<String, usize>,
     wildcard_certificates: HashMap<String, usize>,
-    /// Page sites by full lowercase host.
+    /// Page sites by full lowercase host: the default host and every custom hostname.
     pages: HashMap<String, PageSite>,
+    /// Custom hostname to its domain record id, for the HTTPS readiness probe.
+    page_domains: HashMap<String, String>,
     /// The S3 bucket of each volume a page serves.
     buckets_by_volume: HashMap<String, StorageBucket>,
 }
@@ -301,6 +303,37 @@ impl State {
             if route_hosts.contains(host.as_str()) {
                 bail!("page host collides with a route")
             }
+            let mut custom = HashSet::new();
+            for domain in &site.domains {
+                if domain.domain_id.is_empty() {
+                    bail!("page domain without an id")
+                }
+                if domain.hostname.contains('*') {
+                    bail!("wildcard page domain")
+                }
+                let hostname = domain.hostname.to_ascii_lowercase();
+                validate_host(&hostname)?;
+                if !snapshot.storage_domain.is_empty()
+                    && (hostname == snapshot.storage_domain
+                        || hostname.ends_with(&format!(".{}", snapshot.storage_domain)))
+                {
+                    bail!("page domain on the storage host")
+                }
+                if !page_hosts.insert(hostname.clone()) {
+                    bail!("duplicate page host")
+                }
+                if route_hosts.contains(hostname.as_str()) {
+                    bail!("page domain collides with a route")
+                }
+                custom.insert(hostname);
+            }
+            if !site.redirect_host.is_empty() {
+                let redirect = site.redirect_host.to_ascii_lowercase();
+                validate_host(&redirect)?;
+                if !custom.contains(&redirect) {
+                    bail!("page redirect is not one of its domains")
+                }
+            }
         }
         let mut certificates = Vec::new();
         let mut skipped = Vec::new();
@@ -404,6 +437,7 @@ impl Config {
             }
         }
         let mut pages = HashMap::new();
+        let mut page_domains = HashMap::new();
         for site in &snapshot.page_sites {
             let host = format!(
                 "{}.{}.{}",
@@ -411,6 +445,11 @@ impl Config {
             )
             .to_ascii_lowercase();
             pages.insert(host, site.clone());
+            for domain in &site.domains {
+                let hostname = domain.hostname.to_ascii_lowercase();
+                page_domains.insert(hostname.clone(), domain.domain_id.clone());
+                pages.insert(hostname, site.clone());
+            }
         }
         let mut buckets_by_volume = HashMap::new();
         for bucket in &snapshot.storage_buckets {
@@ -425,8 +464,23 @@ impl Config {
             exact_certificates,
             wildcard_certificates,
             pages,
+            page_domains,
             buckets_by_volume,
         }
+    }
+    /// page_default_host is a page's own address: `<page>.<namespace slug>.<pages domain>`.
+    pub fn page_default_host(&self, site: &PageSite) -> String {
+        format!(
+            "{}.{}.{}",
+            site.page_name, site.namespace_slug, self.snapshot.pages_domain
+        )
+        .to_ascii_lowercase()
+    }
+    /// page_domain is the domain record id when host is one of a page's custom hostnames.
+    pub fn page_domain(&self, host: &str) -> Option<&str> {
+        self.page_domains
+            .get(&host.to_ascii_lowercase())
+            .map(String::as_str)
     }
     pub fn page(&self, host: &str) -> Option<&PageSite> {
         self.pages.get(&host.to_ascii_lowercase())
@@ -958,6 +1012,11 @@ mod tests {
             spa: true,
             available: true,
             logs_account_id: "7".into(),
+            domains: vec![crate::proto::PageDomain {
+                hostname: "shop.example.com".into(),
+                domain_id: "domain".into(),
+            }],
+            redirect_host: "shop.example.com".into(),
         });
         state.apply(snap.clone()).unwrap();
         let config = state.config.load_full().unwrap();
@@ -969,6 +1028,17 @@ mod tests {
             "page"
         );
         assert!(config.page("other.tenant.pages.example.com").is_none());
+        assert_eq!(config.page("SHOP.EXAMPLE.COM").unwrap().page_id, "page");
+        assert_eq!(config.page_domain("shop.example.com"), Some("domain"));
+        assert!(
+            config
+                .page_domain("blog.tenant.pages.example.com")
+                .is_none()
+        );
+        assert_eq!(
+            config.page_default_host(config.page("shop.example.com").unwrap()),
+            "blog.tenant.pages.example.com"
+        );
         assert_eq!(config.bucket_for_volume("volume").unwrap().name, "data");
 
         // Each bad entry keeps the previous snapshot.
@@ -1000,6 +1070,31 @@ mod tests {
         assert!(state.apply(bad).is_err());
         let mut bad = snap.clone();
         bad.page_sites.push(bad.page_sites[0].clone());
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites[0].domains[0].domain_id = "".into();
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites[0].domains[0].hostname = "*.example.com".into();
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites[0].domains[0].hostname = "app.example.com".into();
+        bad.routes.push(crate::proto::Route {
+            hosts: vec!["app.example.com".into()],
+            ..Default::default()
+        });
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites[0].domains[0].hostname = "bucket.s3.example.com".into();
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites[0].redirect_host = "other.example.com".into();
+        assert!(state.apply(bad).is_err());
+        let mut bad = snap.clone();
+        bad.page_sites[0].domains.push(crate::proto::PageDomain {
+            hostname: "shop.example.com".into(),
+            domain_id: "other".into(),
+        });
         assert!(state.apply(bad).is_err());
         assert_eq!(
             state

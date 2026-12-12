@@ -54,6 +54,14 @@ message PageSite {
   bool spa = 7;
   bool available = 8;
   string logs_account_id = 9;
+  repeated PageDomain domains = 10;
+  // The page's default address redirects here when set: one verified, active domain.
+  string redirect_host = 11;
+}
+// A verified custom hostname served by the same page.
+message PageDomain {
+  string hostname = 1;
+  string domain_id = 2;
 }
 message Identity {
   string namespace_id = 1;

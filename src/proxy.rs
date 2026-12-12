@@ -452,14 +452,22 @@ impl ProxyHttp for Proxy {
         {
             ctx.page = Some(site.clone());
             if !ctx.tls {
-                // Pages redirect plain HTTP to HTTPS, except ACME HTTP-01 challenges.
+                // Pages redirect plain HTTP to HTTPS, or straight to the page's redirect
+                // domain in one hop, except ACME HTTP-01 challenges.
                 let target = s
                     .req_header()
                     .uri
                     .path_and_query()
                     .map(|v| v.as_str())
                     .unwrap_or("/");
-                let location = format!("https://{host}{target}");
+                let redirect = if !site.redirect_host.is_empty()
+                    && host.eq_ignore_ascii_case(&config.page_default_host(site))
+                {
+                    &site.redirect_host
+                } else {
+                    &host
+                };
+                let location = format!("https://{redirect}{target}");
                 return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
             }
             let encoding = crate::compression::choose(&s.req_header().headers);
@@ -486,7 +494,7 @@ impl ProxyHttp for Proxy {
                 )
                 .await;
             }
-            return crate::pages::serve(&self.state, &config, s, site, ctx.tls).await;
+            return crate::pages::serve(&self.state, &config, s, site, &host, ctx.tls).await;
         }
         let encoding = crate::compression::choose(&s.req_header().headers);
         let mut normalized = s.req_header().clone();
