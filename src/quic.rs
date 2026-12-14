@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-struct UploadGuard(tokio::task::JoinHandle<()>);
+struct UploadGuard(futures_util::stream::AbortHandle);
 impl Drop for UploadGuard {
     fn drop(&mut self) {
         self.0.abort();
@@ -112,6 +112,10 @@ async fn connection(
     else {
         return;
     };
+    state
+        .metrics
+        .quic_connections
+        .fetch_add(1, Ordering::Relaxed);
     while let Ok(Some(resolver)) = h3.accept().await {
         let state = state.clone();
         let client = client.clone();
@@ -126,6 +130,10 @@ async fn connection(
             }
         });
     }
+    state
+        .metrics
+        .quic_connections
+        .fetch_sub(1, Ordering::Relaxed);
 }
 async fn forward(
     request: http::Request<()>,
@@ -136,7 +144,7 @@ async fn forward(
     peer: SocketAddr,
     sni: String,
 ) -> Result<()> {
-    let (mut sender, mut receiver) = stream.split();
+    let (mut sender, receiver) = stream.split();
     let (parts, _) = request.into_parts();
     let host = parts
         .uri
@@ -150,37 +158,25 @@ async fn forward(
         .map(|s| s.as_str())
         .unwrap_or("/");
     let url = format!("http://{bridge}{uri}");
-    let (body_tx, body_rx) = tokio::sync::mpsc::channel::<
-        std::result::Result<http_body::Frame<Bytes>, std::io::Error>,
-    >(8);
-    let upload = UploadGuard(tokio::spawn(async move {
-        loop {
-            match receiver.recv_data().await {
-                Ok(Some(mut data)) => {
-                    let bytes = data.copy_to_bytes(data.remaining());
-                    if body_tx
-                        .send(Ok(http_body::Frame::data(bytes)))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    if let Ok(Some(trailers)) = receiver.recv_trailers().await {
-                        let _ = body_tx.send(Ok(http_body::Frame::trailers(trailers))).await;
-                    }
-                    break;
-                }
-                Err(_) => {
-                    let _ = body_tx
-                        .send(Err(std::io::Error::other("HTTP/3 request interrupted")))
-                        .await;
-                    break;
-                }
-            }
+    // Pull HTTP/3 frames only when the bridge is ready to write. No per-stream
+    // upload task or intermediate queue. Preserve trailers and propagate resets.
+    let frames = futures_util::stream::try_unfold(Some(receiver), |receiver| async move {
+        let Some(mut receiver) = receiver else {
+            return Ok::<_, h3::error::StreamError>(None);
+        };
+        let data = receiver.recv_data().await?;
+        if let Some(mut data) = data {
+            let bytes = data.copy_to_bytes(data.remaining());
+            return Ok(Some((http_body::Frame::data(bytes), Some(receiver))));
         }
-    }));
+        Ok(receiver
+            .recv_trailers()
+            .await?
+            .map(|t| (http_body::Frame::trailers(t), None)))
+    });
+    let (frames, abort) = futures_util::stream::abortable(frames);
+    // A response can finish before the request has finished uploading.
+    let _upload = UploadGuard(abort);
     let mut headers = parts.headers;
     crate::proxy::coalesce_cookies(&mut headers)?;
     for name in [
@@ -200,15 +196,12 @@ async fn forward(
         .header("x-kproxy-token", &state.bridge_token)
         .header("x-kproxy-peer", peer.to_string())
         .header("x-kproxy-tls", metadata.to_string())
-        .body(reqwest::Body::wrap(http_body_util::StreamBody::new(
-            tokio_stream::wrappers::ReceiverStream::new(body_rx),
-        )))
+        .body(reqwest::Body::wrap(http_body_util::StreamBody::new(frames)))
         .send()
         .await;
     let response = match result {
         Ok(response) => response,
         Err(_) => {
-            upload.0.abort();
             let body = crate::proxy::unavailable();
             let response = http::Response::builder()
                 .status(502)
@@ -250,8 +243,5 @@ async fn forward(
         }
     }
     sender.finish().await?;
-    // An upstream may finish without consuming a request body. Don't retain a
-    // detached receiver waiting indefinitely for a client to finish uploading.
-    upload.0.abort();
     Ok(())
 }

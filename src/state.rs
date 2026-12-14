@@ -11,7 +11,6 @@ use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{Arc, atomic::AtomicUsize},
-    time::Instant,
 };
 
 /// Bytes all S3 control bodies may hold at once: 64 MiB.
@@ -43,19 +42,10 @@ pub struct Config {
     /// Custom hostname to its domain record id, for the HTTPS readiness probe.
     page_domains: HashMap<String, String>,
     /// The S3 bucket of each volume a page serves.
-    buckets_by_volume: HashMap<String, StorageBucket>,
-}
-pub struct Upstream {
-    pub active: AtomicUsize,
-    pub failed: std::sync::Mutex<(u32, Option<Instant>)>,
-}
-impl Default for Upstream {
-    fn default() -> Self {
-        Self {
-            active: AtomicUsize::new(0),
-            failed: std::sync::Mutex::new((0, None)),
-        }
-    }
+    buckets_by_volume: HashMap<String, usize>,
+    buckets_by_slug: HashMap<String, HashMap<String, usize>>,
+    buckets_by_namespace: HashMap<String, HashMap<String, usize>>,
+    pools: Vec<Arc<crate::balance::Pool>>,
 }
 pub struct State {
     pub services: crate::ondemand::Services,
@@ -64,8 +54,10 @@ pub struct State {
     pub storage_clients: std::sync::Mutex<HashMap<String, tonic::transport::Channel>>,
     pub config: ArcSwapOption<Config>,
     pub challenge_client: std::sync::RwLock<Option<crate::control::ChallengeClient>>,
-    pub upstreams: std::sync::Mutex<HashMap<String, Arc<Upstream>>>,
+
     pub requests: AtomicUsize,
+    pub metrics: Arc<crate::metrics::Metrics>,
+    pub access_log: Option<crate::access_log::AccessLog>,
     pub quic_ready: std::sync::atomic::AtomicBool,
     pub bridge_token: String,
     pub quic_port: u16,
@@ -83,8 +75,10 @@ impl State {
             storage_clients: Default::default(),
             config: ArcSwapOption::empty(),
             challenge_client: std::sync::RwLock::new(None),
-            upstreams: Default::default(),
+
             requests: AtomicUsize::new(0),
+            metrics: Arc::default(),
+            access_log: None,
             quic_ready: std::sync::atomic::AtomicBool::new(false),
             bridge_token: token,
             quic_port,
@@ -374,34 +368,24 @@ impl State {
             .lock()
             .unwrap()
             .retain(|hash, _| used.contains(hash));
-        // Keep per-upstream counters across snapshots and in-flight requests. Drop removed entries.
-        let addresses: std::collections::HashSet<_> = snapshot
-            .routes
+        let endpoints: HashSet<_> = snapshot
+            .storage_buckets
             .iter()
-            .flat_map(|r| r.upstreams.iter().cloned())
+            .map(|b| b.endpoint.as_str())
             .collect();
-        self.upstreams
+        self.storage_clients
             .lock()
             .unwrap()
-            .retain(|u, _| addresses.contains(u));
-        self.storage_clients.lock().unwrap().retain(|address, _| {
-            snapshot
-                .storage_buckets
-                .iter()
-                .any(|bucket| &bucket.endpoint == address)
-        });
-        let config = Arc::new(Config::new(snapshot, certificates, trusted));
+            .retain(|address, _| endpoints.contains(address.as_str()));
+        let previous = self.config.load_full();
+        let pools = crate::balance::pools(
+            &snapshot.routes,
+            previous.as_ref().map_or(&[], |c| c.pools.as_slice()),
+        );
+        let config = Arc::new(Config::new(snapshot, certificates, trusted, pools));
         self.config.store(Some(config.clone()));
         self.services.apply(&config.snapshot);
         Ok(skipped)
-    }
-    pub fn upstream(&self, address: &str) -> Arc<Upstream> {
-        self.upstreams
-            .lock()
-            .unwrap()
-            .entry(address.into())
-            .or_default()
-            .clone()
     }
 }
 /// The part of a host a one-label wildcard covers: `b.c` for `a.b.c`.
@@ -410,7 +394,12 @@ fn wildcard_suffix(host: &str) -> Option<&str> {
     (!label.is_empty() && !rest.is_empty()).then_some(rest)
 }
 impl Config {
-    fn new(snapshot: Snapshot, certificates: Vec<Certificate>, trusted: Vec<IpNet>) -> Self {
+    fn new(
+        snapshot: Snapshot,
+        certificates: Vec<Certificate>,
+        trusted: Vec<IpNet>,
+        pools: Vec<Arc<crate::balance::Pool>>,
+    ) -> Self {
         let mut exact_routes: HashMap<String, Vec<usize>> = HashMap::new();
         let mut wildcard_routes: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, r) in snapshot.routes.iter().enumerate() {
@@ -455,8 +444,19 @@ impl Config {
             }
         }
         let mut buckets_by_volume = HashMap::new();
-        for bucket in &snapshot.storage_buckets {
-            buckets_by_volume.insert(bucket.volume_id.clone(), bucket.clone());
+        let mut buckets_by_slug = HashMap::new();
+        let mut buckets_by_namespace = HashMap::new();
+        for (i, bucket) in snapshot.storage_buckets.iter().enumerate() {
+            buckets_by_volume.insert(bucket.volume_id.clone(), i);
+            buckets_by_slug
+                .entry(bucket.namespace_slug.clone())
+                .or_insert_with(HashMap::new)
+                .insert(bucket.name.clone(), i);
+            buckets_by_namespace
+                .entry(bucket.namespace_id.clone())
+                .or_insert_with(HashMap::new)
+                .entry(bucket.name.clone())
+                .or_insert(i);
         }
         Self {
             snapshot,
@@ -469,6 +469,9 @@ impl Config {
             pages,
             page_domains,
             buckets_by_volume,
+            buckets_by_slug,
+            buckets_by_namespace,
+            pools,
         }
     }
     /// page_default_host is a page's own address: `<page>.<namespace slug>.<pages domain>`.
@@ -489,9 +492,29 @@ impl Config {
         self.pages.get(&host.to_ascii_lowercase())
     }
     pub fn bucket_for_volume(&self, volume_id: &str) -> Option<&StorageBucket> {
-        self.buckets_by_volume.get(volume_id)
+        self.snapshot
+            .storage_buckets
+            .get(*self.buckets_by_volume.get(volume_id)?)
     }
+    pub fn bucket(&self, slug: &str, name: &str) -> Option<&StorageBucket> {
+        self.snapshot
+            .storage_buckets
+            .get(*self.buckets_by_slug.get(slug)?.get(name)?)
+    }
+    pub fn copy_source(&self, namespace: &str, name: &str) -> Option<&StorageBucket> {
+        self.snapshot
+            .storage_buckets
+            .get(*self.buckets_by_namespace.get(namespace)?.get(name)?)
+    }
+    #[cfg(test)]
     pub fn route(&self, host: &str, path: &str) -> Option<&Route> {
+        self.route_with_pool(host, path).map(|(r, _)| r)
+    }
+    pub fn route_with_pool(
+        &self,
+        host: &str,
+        path: &str,
+    ) -> Option<(&Route, &Arc<crate::balance::Pool>)> {
         let host = host.to_ascii_lowercase();
         let exact = self
             .exact_routes
@@ -525,9 +548,9 @@ impl Config {
                 }
                 (None, None) => return None,
             };
-            Some(&self.snapshot.routes[next])
+            Some((&self.snapshot.routes[next], &self.pools[next]))
         })
-        .find(|r| {
+        .find(|(r, _)| {
             r.path.is_empty()
                 || if r.exact {
                     path.eq_ignore_ascii_case(&r.path)
@@ -775,6 +798,18 @@ mod tests {
             ..Default::default()
         });
         state.apply(snap.clone()).unwrap();
+        let current = state.config.load_full().unwrap();
+        let bucket = current.bucket("tenant", "path_style").unwrap();
+        assert!(std::ptr::eq(
+            bucket,
+            current.copy_source("ns", "path_style").unwrap()
+        ));
+        assert!(std::ptr::eq(
+            bucket,
+            current.bucket_for_volume("volume").unwrap()
+        ));
+        assert!(current.bucket("other", "path_style").is_none());
+        assert!(current.copy_source("other", "path_style").is_none());
         for endpoint in [
             "http://203.0.113.1:7444",
             "http://user@10.0.0.10:7444",

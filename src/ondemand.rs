@@ -22,7 +22,7 @@ pub struct Activity {
 }
 #[derive(Default)]
 pub struct Services {
-    entries: Mutex<HashMap<String, Arc<Mutex<Activity>>>>,
+    entries: arc_swap::ArcSwap<HashMap<String, Arc<Mutex<Activity>>>>,
     changed: watch::Sender<u64>,
 }
 pub struct Request(Arc<Mutex<Activity>>);
@@ -40,7 +40,9 @@ impl Services {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
     pub fn apply(&self, snapshot: &Snapshot) {
-        let mut entries = self.entries.lock().unwrap();
+        // Keep each service's activity across refreshes without locking the
+        // whole registry while requests arrive or the idle monitor walks it.
+        let mut entries = (**self.entries.load()).clone();
         let mut seen = HashSet::new();
         for r in &snapshot.routes {
             let Some(i) = &r.identity else { continue };
@@ -69,10 +71,11 @@ impl Services {
             }
         }
         entries.retain(|id, _| seen.contains(id));
+        self.entries.store(Arc::new(entries));
         self.notify();
     }
     pub fn begin(&self, id: &str) -> Option<Request> {
-        let entry = self.entries.lock().unwrap().get(id)?.clone();
+        let entry = self.entries.load().get(id)?.clone();
         let mut a = entry.lock().unwrap();
         a.active += 1;
         a.idle_since = None;
@@ -89,7 +92,7 @@ pub async fn monitor(state: Arc<State>, mut stop: watch::Receiver<bool>) {
             continue;
         };
         let idle = Duration::from_secs(config.snapshot.ondemand_idle_timeout_sec.max(1) as u64);
-        let entries = state.services.entries.lock().unwrap();
+        let entries = state.services.entries.load();
         for (id, entry) in entries.iter() {
             let mut a = entry.lock().unwrap();
             if a.reporting
@@ -141,7 +144,7 @@ pub async fn upstreams(
     original: &Route,
     host: &str,
     path: &str,
-) -> Result<Vec<String>, u64> {
+) -> Result<Arc<crate::balance::Pool>, u64> {
     let mut changed = state.services.changed.subscribe();
     let timeout = state
         .config
@@ -152,16 +155,16 @@ pub async fn upstreams(
     loop {
         {
             let config = state.config.load_full().ok_or(1u64)?;
-            let route = config
-                .route(host, path)
-                .filter(|r| same_policy(original, r))
+            let (route, pool) = config
+                .route_with_pool(host, path)
+                .filter(|(r, _)| same_policy(original, r))
                 .ok_or(1u64)?;
             let mut a = request.0.lock().unwrap();
             if !a.reporting {
                 if !route.upstreams.is_empty()
                     && (a.suppressed.is_empty() || route.allocation != a.suppressed)
                 {
-                    return Ok(route.upstreams.clone());
+                    return Ok(pool.clone());
                 }
                 if !route.wakeable {
                     return Err(1);
@@ -235,7 +238,7 @@ mod tests {
     fn quiet_wakeable_route_idles_until_a_request_and_a_new_cell_clears_suppression() {
         let services = Services::default();
         services.apply(&snap(true, "cell-a"));
-        let entry = services.entries.lock().unwrap()["svc"].clone();
+        let entry = services.entries.load()["svc"].clone();
         assert_eq!(entry.lock().unwrap().allocation, "cell-a");
         assert!(entry.lock().unwrap().idle_since.is_some());
 
@@ -256,7 +259,7 @@ mod tests {
     fn a_route_that_cannot_wake_is_not_idle_tracked() {
         let services = Services::default();
         services.apply(&snap(false, "cell-a"));
-        let entries = services.entries.lock().unwrap();
+        let entries = services.entries.load();
         let activity = entries["svc"].lock().unwrap();
         assert!(activity.allocation.is_empty());
         assert!(activity.idle_since.is_none());

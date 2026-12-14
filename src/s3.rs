@@ -86,15 +86,6 @@ fn bucket_key(config: &Config, host: &str, path: &str) -> Option<(String, String
         _ => None,
     }
 }
-pub fn selected_bucket(config: &Config, host: &str, path: &str) -> Option<StorageBucket> {
-    let (namespace, bucket, _) = bucket_key(config, host, path)?;
-    config
-        .snapshot
-        .storage_buckets
-        .iter()
-        .find(|b| b.namespace_slug == namespace && b.name == bucket)
-        .cloned()
-}
 fn operation(
     method: &str,
     key: &str,
@@ -349,6 +340,7 @@ pub async fn serve(
     session: &mut Session,
     host: &str,
     tls: bool,
+    log_bucket: &mut Option<StorageBucket>,
 ) -> Result<(bool, Option<StorageBucket>)> {
     use sp::Operation::*;
     let selected = bucket_key(config, host, session.req_header().uri.path());
@@ -407,15 +399,10 @@ pub async fn serve(
             }
         }
     }
-    let Some(bucket) = config
-        .snapshot
-        .storage_buckets
-        .iter()
-        .find(|b| b.namespace_slug == namespace && b.name == bucket_name)
-        .cloned()
-    else {
+    let Some(bucket) = config.bucket(&namespace, &bucket_name).cloned() else {
         return Ok((error(state, session, tls, 404, "NoSuchBucket").await?, None));
     };
+    *log_bucket = Some(bucket.clone());
     let copy = session
         .req_header()
         .headers
@@ -559,11 +546,7 @@ pub async fn serve(
         )
         .decode_utf8_lossy();
         let source_name = source.split('/').next().unwrap_or("");
-        let source_bucket = config
-            .snapshot
-            .storage_buckets
-            .iter()
-            .find(|b| b.namespace_id == bucket.namespace_id && b.name == source_name);
+        let source_bucket = config.copy_source(&bucket.namespace_id, source_name);
         if let Some(source_bucket) = source_bucket.filter(|b| b.runner_id != bucket.runner_id) {
             let mut source_transfer = Transfer::open(
                 state,

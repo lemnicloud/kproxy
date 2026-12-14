@@ -1,6 +1,7 @@
 use crate::{
+    balance::{Pool, Upstream},
     proto::Route,
-    state::{Config, State, Upstream},
+    state::{Config, State},
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -27,6 +28,7 @@ pub struct Proxy {
     pub bridge_only: bool,
 }
 pub struct Context {
+    metrics: Arc<crate::metrics::Metrics>,
     started: Instant,
     config: Option<Arc<Config>>,
     route: Option<Route>,
@@ -35,7 +37,9 @@ pub struct Context {
     tls: bool,
     request: Value,
     selected: Option<Arc<Upstream>>,
-    tried: HashSet<String>,
+    connected: bool,
+    tried: HashSet<SocketAddr>,
+    pool: Option<Arc<Pool>>,
     proto: String,
     storage: Option<crate::proto::StorageBucket>,
     s3: bool,
@@ -48,8 +52,14 @@ pub struct Context {
 }
 impl Drop for Context {
     fn drop(&mut self) {
+        self.metrics.active.fetch_sub(1, Ordering::Relaxed);
+        if self.connected {
+            self.metrics
+                .upstream_connections
+                .fetch_sub(1, Ordering::Relaxed);
+        }
         if let Some(u) = self.selected.take() {
-            u.active.fetch_sub(1, Ordering::Relaxed);
+            u.release();
         }
     }
 }
@@ -324,7 +334,9 @@ pub fn forbidden() -> &'static str {
 impl ProxyHttp for Proxy {
     type CTX = Context;
     fn new_ctx(&self) -> Context {
+        self.state.metrics.active.fetch_add(1, Ordering::Relaxed);
         Context {
+            metrics: self.state.metrics.clone(),
             started: Instant::now(),
             config: None,
             route: None,
@@ -333,7 +345,9 @@ impl ProxyHttp for Proxy {
             tls: false,
             request: Value::Null,
             selected: None,
+            connected: false,
             tried: HashSet::new(),
+            pool: None,
             proto: String::new(),
             storage: None,
             s3: false,
@@ -442,13 +456,13 @@ impl ProxyHttp for Proxy {
                     .starts_with("/.well-known/acme-challenge/"))
         {
             ctx.s3 = true;
-            ctx.storage = crate::s3::selected_bucket(&config, &host, s.req_header().uri.path());
+
             if let Some(compression) = s.downstream_modules_ctx.get_mut::<ResponseCompression>() {
                 compression.adjust_level(0);
             }
 
             let (handled, bucket) =
-                crate::s3::serve(&self.state, &config, s, &host, ctx.tls).await?;
+                crate::s3::serve(&self.state, &config, s, &host, ctx.tls, &mut ctx.storage).await?;
             ctx.storage = bucket;
             return Ok(handled);
         }
@@ -531,11 +545,14 @@ impl ProxyHttp for Proxy {
             .await;
         }
         let path = s.req_header().uri.path().to_string();
-        ctx.route = ctx
+        if let Some((route, pool)) = ctx
             .config
             .as_ref()
-            .and_then(|config| config.route(&host, &path))
-            .cloned();
+            .and_then(|c| c.route_with_pool(&host, &path))
+        {
+            ctx.route = Some(route.clone());
+            ctx.pool = Some(pool.clone());
+        }
         if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
             if s.req_header().method != http::Method::GET {
                 return reply(
@@ -683,6 +700,7 @@ impl ProxyHttp for Proxy {
                 challenge.redirect_host.clear();
                 challenge.https_only = false;
                 ctx.route = Some(challenge);
+                ctx.pool = Some(anubis.pool.clone());
                 ctx.anubis_proxy = true;
                 ctx.security = "anubis_challenge";
                 return Ok(false);
@@ -778,11 +796,11 @@ impl ProxyHttp for Proxy {
         if let Some(location) = slash_redirect(&route, &path, s.req_header().uri.query()) {
             return reply(&self.state, s, ctx, 308, "", "text/plain", Some(location)).await;
         }
-        let mut upstreams = route.upstreams;
+
         if let Some(id) = route.identity.as_ref() {
             ctx.activity = self.state.services.begin(&id.service_id);
             if route.wakeable {
-                upstreams = Vec::new();
+                ctx.pool = None;
                 if let Some(activity) = &ctx.activity {
                     match crate::ondemand::upstreams(
                         &self.state,
@@ -793,13 +811,13 @@ impl ProxyHttp for Proxy {
                     )
                     .await
                     {
-                        Ok(ready) => upstreams = ready,
+                        Ok(ready) => ctx.pool = Some(ready),
                         Err(retry) => ctx.retry_after = Some(retry.max(1)),
                     }
                 }
             }
         }
-        if upstreams.is_empty() {
+        if ctx.pool.as_ref().is_none_or(|pool| pool.len() == 0) {
             return reply(
                 &self.state,
                 s,
@@ -811,7 +829,7 @@ impl ProxyHttp for Proxy {
             )
             .await;
         }
-        ctx.route.as_mut().unwrap().upstreams = upstreams;
+
         if let Some(compression) = s.downstream_modules_ctx.get_mut::<ResponseCompression>() {
             compression.adjust_algorithm_level(Algorithm::Gzip, 4);
             compression.adjust_algorithm_level(Algorithm::Brotli, 4);
@@ -821,31 +839,43 @@ impl ProxyHttp for Proxy {
     }
     async fn upstream_peer(&self, _s: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
         if let Some(previous) = ctx.selected.take() {
-            previous.active.fetch_sub(1, Ordering::Relaxed);
+            previous.release();
         }
-        let route = ctx.route.as_ref().unwrap();
-        let chosen = route
-            .upstreams
-            .iter()
-            .filter(|u| !ctx.tried.contains(*u))
-            .map(|address| (address, self.state.upstream(address)))
-            .filter(|(_, u)| {
-                let f = u.failed.lock().unwrap();
-                f.0 < 3 || f.1.is_none_or(|at| at.elapsed() > Duration::from_secs(10))
-            })
-            .min_by_key(|(_, u)| u.active.load(Ordering::Relaxed));
-        let Some((address, upstream)) = chosen else {
+        let Some(upstream) = ctx.pool.as_ref().and_then(|p| p.select(&ctx.tried)) else {
             return Error::e_explain(ErrorType::HTTPStatus(503), "no available upstream");
         };
-        upstream.active.fetch_add(1, Ordering::Relaxed);
+        if !ctx.tried.is_empty() {
+            ctx.metrics.retries.fetch_add(1, Ordering::Relaxed);
+        }
+        let address = upstream.address;
         ctx.selected = Some(upstream);
-        ctx.tried.insert(address.clone());
-        let mut peer = HttpPeer::new(address.parse::<SocketAddr>().unwrap(), false, String::new());
+        ctx.tried.insert(address);
+        let mut peer = HttpPeer::new(address, false, String::new());
         peer.options.connection_timeout = Some(Duration::from_secs(2));
         peer.options.read_timeout = Some(Duration::from_secs(60));
         peer.options.write_timeout = Some(Duration::from_secs(60));
         peer.options.idle_timeout = Some(Duration::from_secs(90));
         Ok(Box::new(peer))
+    }
+    // The upstream hop uses HTTP/1. Count busy connections, including reused
+    // ones, from successful checkout through completion or cancellation.
+    async fn connected_to_upstream(
+        &self,
+        _s: &mut Session,
+        _reused: bool,
+        _peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        _digest: Option<&pingora::protocols::Digest>,
+        ctx: &mut Context,
+    ) -> Result<()> {
+        if !ctx.connected {
+            ctx.connected = true;
+            ctx.metrics
+                .upstream_connections
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
     async fn upstream_request_filter(
         &self,
@@ -930,7 +960,7 @@ impl ProxyHttp for Proxy {
     ) -> Result<()> {
         defaults(&self.state, response, ctx.tls)?;
         if let Some(u) = &ctx.selected {
-            *u.failed.lock().unwrap() = (0, None);
+            u.succeeded();
         }
         let no_transform = response
             .headers
@@ -967,16 +997,12 @@ impl ProxyHttp for Proxy {
         mut e: Box<Error>,
     ) -> Box<Error> {
         if let Some(u) = &ctx.selected {
-            let mut f = u.failed.lock().unwrap();
-            f.0 += 1;
-            f.1 = Some(Instant::now());
+            ctx.metrics.failures.fetch_add(1, Ordering::Relaxed);
+            u.failed();
         }
         e.set_retry(
             ctx.started.elapsed() < Duration::from_secs(5)
-                && ctx
-                    .route
-                    .as_ref()
-                    .is_some_and(|r| ctx.tried.len() < r.upstreams.len()),
+                && ctx.pool.as_ref().is_some_and(|r| ctx.tried.len() < r.len()),
         );
         e
     }
@@ -1028,8 +1054,22 @@ impl ProxyHttp for Proxy {
     }
     async fn logging(&self, s: &mut Session, _e: Option<&Error>, ctx: &mut Context) {
         let response = s.response_written();
+        let status = response.map_or(0, |r| r.status.as_u16());
+        let elapsed = ctx.started.elapsed();
+        ctx.metrics.observe(status, elapsed);
+        if ctx.s3 {
+            ctx.metrics
+                .s3_in
+                .fetch_add(s.body_bytes_read() as u64, Ordering::Relaxed);
+            ctx.metrics
+                .s3_out
+                .fetch_add(s.body_bytes_sent() as u64, Ordering::Relaxed);
+        }
+        let Some(log) = &self.state.access_log else {
+            return;
+        };
         let identity = ctx.route.as_ref().and_then(|r| r.identity.as_ref());
-        let mut record = json!({"level":"info","ts":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),"logger":"http.log.access","msg":"handled request","request":ctx.request,"bytes_read":s.body_bytes_read(),"user_id":"","duration":ctx.started.elapsed().as_secs_f64(),"size":s.body_bytes_sent(),"status":response.map(|r|r.status.as_u16()).unwrap_or(0),"resp_headers":response.map(|r|headers(&r.headers)).unwrap_or(json!({})),"logs_account_id":identity.map(|i|i.logs_account_id.as_str()).unwrap_or("0")});
+        let mut record = json!({"level":"info","ts":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),"logger":"http.log.access","msg":"handled request","request":ctx.request.take(),"bytes_read":s.body_bytes_read(),"user_id":"","duration":elapsed.as_secs_f64(),"size":s.body_bytes_sent(),"status":status,"resp_headers":response.map(|r|headers(&r.headers)).unwrap_or(json!({})),"logs_account_id":identity.map(|i|i.logs_account_id.as_str()).unwrap_or("0")});
         record["security"] = json!(ctx.security);
         if let Some(i) = identity {
             record["namespace_id"] = json!(i.namespace_id);
@@ -1052,7 +1092,7 @@ impl ProxyHttp for Proxy {
             record["volume_name"] = json!(page.volume_name);
             record["logs_account_id"] = json!(page.logs_account_id);
         }
-        println!("{}", log_line(record));
+        log.enqueue(log_line(record));
     }
 }
 

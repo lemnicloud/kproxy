@@ -8,6 +8,7 @@ use std::{
 
 pub struct Anubis {
     pub address: SocketAddr,
+    pub pool: std::sync::Arc<crate::balance::Pool>,
     client: reqwest::Client,
 }
 impl Anubis {
@@ -15,6 +16,7 @@ impl Anubis {
         crate::tls::install_provider();
         Ok(Self {
             address,
+            pool: std::sync::Arc::new(crate::balance::Pool::single(address)),
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())

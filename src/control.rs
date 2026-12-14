@@ -48,19 +48,37 @@ pub async fn challenge(
     Ok(response.into_inner().key_authorization)
 }
 
+struct Backoff(u64);
+impl Backoff {
+    fn reset(&mut self) {
+        self.0 = 1
+    }
+    fn next(&mut self, jitter: u8) -> Duration {
+        let millis = self.0 * 1000;
+        self.0 = (self.0 * 2).min(30);
+        // Spread reconnects over the last quarter of each interval.
+        Duration::from_millis(millis - millis * u64::from(jitter) / 1020)
+    }
+}
+
 pub async fn run(
     state: Arc<State>,
     options: Options,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut backoff = 1;
+    let mut backoff = Backoff(1);
     loop {
-        let result = tokio::select! {_ = stop.changed()=>return, result=watch(state.clone(),&options)=>result};
+        let result = tokio::select! {_ = stop.changed()=>return, result=watch(state.clone(),&options,&mut backoff)=>result};
+        state
+            .metrics
+            .connected
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         if let Err(err) = result {
             eprintln!("kproxy control connection unavailable: {err}");
         }
-        tokio::select! {_ = stop.changed()=>return,_=tokio::time::sleep(Duration::from_secs(backoff))=>{}}
-        backoff = (backoff * 2).min(30);
+        let mut jitter = [0u8];
+        let _ = openssl::rand::rand_bytes(&mut jitter);
+        tokio::select! {_ = stop.changed()=>return,_=tokio::time::sleep(backoff.next(jitter[0]))=>{}}
     }
 }
 fn control_endpoint(options: &Options) -> Result<Endpoint> {
@@ -86,7 +104,7 @@ fn control_endpoint(options: &Options) -> Result<Endpoint> {
     }
     Ok(endpoint)
 }
-async fn watch(state: Arc<State>, options: &Options) -> Result<()> {
+async fn watch(state: Arc<State>, options: &Options, backoff: &mut Backoff) -> Result<()> {
     let channel = control_endpoint(options)?.connect().await?;
     let token: tonic::metadata::MetadataValue<_> = format!("Bearer {}", options.token)
         .parse()
@@ -105,6 +123,10 @@ async fn watch(state: Arc<State>, options: &Options) -> Result<()> {
     });
     req.metadata_mut().insert("authorization", token.clone());
     let mut stream = client.watch(req).await?.into_inner();
+    state
+        .metrics
+        .connected
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     loop {
         let snapshot = tokio::time::timeout(Duration::from_secs(90), stream.message())
             .await
@@ -131,6 +153,12 @@ async fn watch(state: Arc<State>, options: &Options) -> Result<()> {
         let rejected = result.is_err();
         if rejected {
             eprintln!("kproxy rejected configuration");
+        } else {
+            backoff.reset();
+            state
+                .metrics
+                .last_snapshot
+                .store(Some(Arc::new(std::time::Instant::now())));
         }
         let skipped = result.unwrap_or_default();
         if !skipped.is_empty() {
@@ -237,6 +265,15 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    #[test]
+    fn reconnect_delay_caps_and_resets() {
+        let mut b = super::Backoff(1);
+        for expected in [1, 2, 4, 8, 16, 30, 30] {
+            assert_eq!(b.next(0), std::time::Duration::from_secs(expected))
+        }
+        b.reset();
+        assert_eq!(b.next(255), std::time::Duration::from_millis(750));
+    }
     #[test]
     fn explicit_plaintext_and_tls_endpoints() {
         for (url, accepted) in [
