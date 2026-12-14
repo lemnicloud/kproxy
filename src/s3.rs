@@ -646,7 +646,12 @@ pub async fn serve(
             Some(bucket),
         ));
     }
-    if op == OpGet {
+    if result.status == 304 {
+        let mut h = ResponseHeader::build(304, Some(4))?;
+        super::proxy::defaults(state, &mut h, tls)?;
+        h.insert_header("ETag", format!("\"{}\"", result.etag))?;
+        session.write_response_header(Box::new(h), true).await?;
+    } else if op == OpGet {
         let mut h = ResponseHeader::build(result.status as u16, Some(8))?;
         super::proxy::defaults(state, &mut h, tls)?;
         h.insert_header("Content-Length", result.size.to_string())?;
@@ -762,6 +767,13 @@ fn result_xml(
     r: &sp::Result,
 ) -> String {
     use sp::Operation::*;
+    let param = |name: &str| xml(q.get(name).map(String::as_str).unwrap_or(""));
+    let limit = |name: &str| {
+        q.get(name)
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1000)
+            .min(1000)
+    };
     match op {
         OpList => {
             let v2 = q.get("list-type").is_some_and(|v| v == "2");
@@ -770,24 +782,22 @@ fn result_xml(
                 xml(bucket),
                 xml(q.get("prefix").map(String::as_str).unwrap_or("")),
                 xml(q.get("delimiter").map(String::as_str).unwrap_or("")),
-                q.get("max-keys")
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .filter(|n| *n > 0 && *n <= 1000)
-                    .unwrap_or(1000),
+                limit("max-keys"),
                 !r.next.is_empty()
             );
             if v2 {
-                out.push_str(&format!(
-                    "<KeyCount>{}</KeyCount><NextContinuationToken>{}</NextContinuationToken>",
-                    r.entries.len(),
-                    xml(&r.next)
-                ))
+                out.push_str(&format!("<KeyCount>{}</KeyCount>", r.entries.len()));
+                if !r.next.is_empty() {
+                    out.push_str(&format!(
+                        "<NextContinuationToken>{}</NextContinuationToken>",
+                        xml(&r.next)
+                    ));
+                }
             } else {
-                out.push_str(&format!(
-                    "<Marker>{}</Marker><NextMarker>{}</NextMarker>",
-                    xml(q.get("marker").map(String::as_str).unwrap_or("")),
-                    xml(&r.next)
-                ))
+                out.push_str(&format!("<Marker>{}</Marker>", param("marker")));
+                if !r.next.is_empty() {
+                    out.push_str(&format!("<NextMarker>{}</NextMarker>", xml(&r.next)));
+                }
             }
             for e in &r.entries {
                 if e.r#type == "prefix" {
@@ -824,25 +834,57 @@ fn result_xml(
             xml(&r.etag)
         ),
         OpParts => {
-            let mut out = String::from("<ListPartsResult>");
-            for part in &r.parts {
+            let marker = q
+                .get("part-number-marker")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            let mut out = format!(
+                "<ListPartsResult><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId><PartNumberMarker>{marker}</PartNumberMarker><MaxParts>{}</MaxParts><IsTruncated>{}</IsTruncated>",
+                xml(bucket),
+                xml(key),
+                param("uploadId"),
+                limit("max-parts"),
+                !r.next.is_empty()
+            );
+            if !r.next.is_empty() {
                 out.push_str(&format!(
-                    "<Part><PartNumber>{}</PartNumber><ETag>&quot;{}&quot;</ETag></Part>",
-                    part.number,
-                    xml(&part.etag)
-                ))
+                    "<NextPartNumberMarker>{}</NextPartNumberMarker>",
+                    xml(&r.next)
+                ));
+            }
+            for part in &r.parts {
+                out.push_str(&format!("<Part><PartNumber>{}</PartNumber><ETag>&quot;{}&quot;</ETag><Size>{}</Size><LastModified>{}</LastModified></Part>",part.number,xml(&part.etag),part.size,date(part.modified_unix_ms)));
             }
             out.push_str("</ListPartsResult>");
             out
         }
         OpUploads => {
-            let mut out = String::from("<ListMultipartUploadsResult>");
-            for entry in &r.entries {
+            let mut out = format!(
+                "<ListMultipartUploadsResult><Bucket>{}</Bucket><KeyMarker>{}</KeyMarker><UploadIdMarker>{}</UploadIdMarker><Prefix>{}</Prefix><Delimiter>{}</Delimiter><MaxUploads>{}</MaxUploads><IsTruncated>{}</IsTruncated>",
+                xml(bucket),
+                param("key-marker"),
+                param("upload-id-marker"),
+                param("prefix"),
+                param("delimiter"),
+                limit("max-uploads"),
+                !r.next.is_empty()
+            );
+            if !r.next.is_empty() {
                 out.push_str(&format!(
-                    "<Upload><Key>{}</Key><UploadId>{}</UploadId></Upload>",
-                    xml(&entry.name),
-                    xml(&entry.r#type)
-                ))
+                    "<NextKeyMarker>{}</NextKeyMarker><NextUploadIdMarker>{}</NextUploadIdMarker>",
+                    xml(&r.next),
+                    xml(&r.upload_id)
+                ));
+            }
+            for entry in &r.entries {
+                if entry.r#type == "prefix" {
+                    out.push_str(&format!(
+                        "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                        xml(&entry.name)
+                    ));
+                } else {
+                    out.push_str(&format!("<Upload><Key>{}</Key><UploadId>{}</UploadId><Initiated>{}</Initiated></Upload>",xml(&entry.name),xml(&entry.r#type),date(entry.modified_unix_ms)));
+                }
             }
             out.push_str("</ListMultipartUploadsResult>");
             out
